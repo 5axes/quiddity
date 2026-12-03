@@ -55,6 +55,8 @@ in [docs/alpha1.md](docs/alpha1.md).
   (other) references removed" on files whose items carry Specify's caller attribute
   (`specify-pmi:caller-attribute:v1`, e.g. editor-saved files). The `specify-core:written:v1`
   special case is gone.
+- Two-component norms and three-component dot products in `haecceity` use fixed-size arrays
+  for their partial sums, reducing heap allocations during hole pattern recognition.
 
 ### Removed
 
@@ -77,6 +79,7 @@ in [docs/alpha1.md](docs/alpha1.md).
 
 ### Fixed
 
+- A semicolon-broken feature note placed without a face site: its box holds every line (#469).
 - `correspond` aligns a revision changed nearly everywhere from what survived the change: the
   axis lines of cylinders, cones and tori with unchanged radii, planes with neighbours of the
   same kinds, and a hole pattern's axis line, besides the unchanged faces and features (#427).

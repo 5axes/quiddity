@@ -43,9 +43,38 @@ in [docs/alpha1.md](docs/alpha1.md).
   `check_against` "refuses a document read by /19" no longer hold: such a document is
   accepted, with a warning for each item this reader reads differently. The document format
   version is unchanged.
+- Face evidence reuses the ordered instance faces from circular pattern discovery in the same
+  inventory, including when no pattern was found.
 
 ### Fixed
 
+- A part frame's gauge representatives now move with the part (#503). Where the part leaves an
+  axis's sign, an axial roll or the sign of a tied oblique bisector unobservable, the
+  representative was taken from the file's axes, so turning the part changed its working frame
+  and with it gauge-chosen record ends, sections and pattern orders (bearing 608ZZ, SK08, elbow
+  duct, pipe flange, pump cover and others among the newly pinned files). The part's own faces now
+  set them: the class's first face off the origin's plane, else the part's first face centroid
+  (then edge start) off it, and for the roll the first face centroid farthest off the axis.
+  This changes the unmoved frame where the file's axes had chosen otherwise: cadgenbench
+  flanged_spool_132 (its chamfers' positions turn about the axis with the roll), GRM-03
+  thumbwheel (frame y and z, and riser 0's height axis, origin and position), string_post (gauge
+  full to orthogonal), and the fixtures golden_oriented_slots, filleted_plate_with_holes and
+  parts/3f89fd15d4993366 (frame y (0, 1, 0) to (0, −1, 0), and z with it; records ordered along
+  the frame follow).
+- Frame inference no longer lets the material origin's ~1e-9 round-off pick a symmetric axis's
+  sign or the rank of mirror-image axes: face offsets are compared on the coordinate floor's
+  grid, not to 9 decimals (pump rotors, guide bar, LM8UU) (#503).
+- A prismatic pocket's section starts at the same corner wherever the part sits: corners whose
+  first coordinate agrees to round-off are ordered by the second (electronics enclosure) (#503).
+- A bounded riser ramp spanning exactly a tenth of its body is structural wherever the part
+  sits; a translation's round-off had dropped the l-bracket's gussets (#503).
+- A face's mesh now covers the face, not most of its surface: a spherical cap closed by a seam
+  meridian to its pole, whose seam circle starts a rounding error short of a turn, took its line
+  pcurve a turn along, past the pole (control-knob face 29: 68573 mm² meshed for 719 mm²); a
+  seamless torus band wider than half a turn was meshed as the complementary band (NIST FTC 11
+  e3 face 3: 978 mm² for 797 mm²). A sphere's trim interval must now keep its latitude within
+  the poles, and a torus band's loops are placed on the face's side as its parameter bounds
+  place them; a contractible hole in such a band is placed round the band as they are (#501).
 - A face bounded by two loops that each run round a cylinder is measured wherever the part is
   placed (#502). Where one loop starts at the parameter halfway round the other (KTH cutting
   tool face 34), the turn's rounding left a gap of a few ulps between that loop's two ends, the

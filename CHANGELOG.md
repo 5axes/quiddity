@@ -28,6 +28,14 @@ in [docs/alpha1.md](docs/alpha1.md).
 
 ### Changed
 
+- `correspond` keeps the files' own placement when it explains the change about as well as the
+  best other alignment: when the identity, by the same inlier test, keeps fewer anchors than the
+  best motion but at least nine-tenths of them (`Thresholds::file_placement`, 0.9) and at least
+  three. The gramil shaft shortened 2 mm at its far end is again compared as it lies in its
+  files, as 0.7.0 compared it (then unaligned, now aligned at the identity): the far end's plate,
+  slot and risers moved X −2, with no whole-part motion and the cutter end's Ø1.6 hole, channel
+  and section recess unmoved; 0.7.1-rc.1 aligned on the far end and moved the whole part X −2.
+  No other revision pair's reading changed (#514).
 - A long one-line knurl or thread callout or feature note (wider at the part's text height than
   32% of the part's extent) is now also broken at its spaces, not only after its semicolons:
   after each "; ", any line still wider than 20 text heights (about 25 capitals, on every part)
@@ -60,6 +68,73 @@ in [docs/alpha1.md](docs/alpha1.md).
 
 ### Fixed
 
+- Hidden-line projection: a stretch of a closed spline edge that starts at the curve's seam is
+  drawn exactly within the curve's knot domain. Its range could start at the domain's far end
+  and run on past it, where the exact curve stops, so the drawn curve fell short of the stretch
+  by up to 6 mm (a closed edge seen in a corpus part). A stretch that crosses the seam is drawn
+  by its points (#500).
+- Corpus-walking kernel tests no longer depend on the corpus's size or order (#498, #499,
+  #500). `tests/fixtures/corpus_first100.txt` lists the first corpus's 100 files: the classify
+  parity sample keeps their seeds and seeds any other file by its name; the drawings
+  exact-curve floor is measured over them, later parts held to the per-part rule; the upgrade
+  check still checks all 100 and their counts, and passes over files already AP242.
+
+- A planar volume probe (a box, a straight-sided prism or an all-planar solid) no longer splits
+  each slice where the planes of two faces meet outside either face. A many-sided blind pocket's
+  cavity check sampled ~28,000 lines per slice, nearly all at such points; the 194-sided
+  pocket's evidence run now takes about 1/19 of the work. Answers are unchanged (#530).
+- `fills_at_most` tries the widest slabs first when it looks for an early answer. It tried them
+  by position, so a box and its mirror image could differ about 20-fold in cost; answers are
+  unchanged (#529).
+- `pmi write --mode replace` (with presentation removed, the default) no longer keeps a source
+  callout that presented a replaced shape aspect when its other links go only to shape aspects
+  the reader skips (no geometry, nothing but the callout uses them): those links go with it
+  (#517). On NIST FTC-08 the source L1 and L2 labels no longer stand beside the generated ones
+  (69 callouts read back, now 67: the 65 written plus the hatched L1–L2 region and the general
+  notes block). The generated L2 label moves, as it no longer avoids the old one.
+  No other NIST AP242, CAx-IF or KTH file's add, replace or remove output changes.
+- `pmi write` no longer draws a part's notes a second time when the file keeps a source notes
+  block that presents them (#517). A kept source callout linked to a read semantic text holding
+  numbered notes takes the notes it states (the same item, or whole notes equal once NX markup
+  is stripped); a general note it does not state is added to its own callout as one more
+  annotation occurrence, named by its text, under the block's lowest ink along its text
+  direction, left-aligned, numbered on, at its text height (estimated from its filled-triangle
+  text). A feature note it states only in part keeps the rest as its feature note. The written
+  "PMI callouts" model holds the block's annotation plane and links the block to its notes item,
+  so a second replace of the written file finds the block again and draws nothing more. On
+  NIST FTC-08 replace and add no longer write the generated notes callout beside the NX block
+  'Note (55)'; no other generated callout moves, and no other NIST AP242, CAx-IF or KTH file's
+  add, replace or remove output changes. The preview (`json::presentation::generated`) has no
+  source file and still lays the notes out.
+- `correspond` no longer lets hypothesis order or round-off choose between a symmetric part's
+  twins (#503). Of motions equally near the identity (within the position tolerance as a
+  fraction of the scale), the one taking more faces onto the face of the same number wins, as
+  exporters usually keep the face order; then the motions alone decide, by their rotation's
+  entries, then their translation, smaller first. The rule applies in the RANSAC choice, among a
+  turned part's equal turns and for the free turn. A hypothesis that leaves the turn about a line
+  free is judged by its nearest turn. Risers and step levels, read in the frame's axes, no longer
+  decide between a motion that keeps the axes and one that turns them: corner-bracket-2020 turned
+  90° about X is now aligned by that turn and `symmetric`, not by a twin farther from the
+  identity. `quiddity FILE` and `quiddity evidence FILE` are unchanged on the pinned corpus, the
+  81 newly pinned files and the in-repo fixtures. `quiddity correspond` changes on 3 of 912 pairs
+  (the revision pairs, `prismatic.step` against each `prismatic_*` fixture, and every one of
+  those files against itself):
+  - `lm8uu.step` (corpus) against itself: `symmetric` with a half turn about Z becomes
+    `unchanged` with the identity; every feature and face carried onto itself.
+  - `prismatic.step` → `prismatic_axis_x.step` (a remodelled part, every face adapted, numbered
+    differently): the other twin, −90° about Y instead of +90°, translation z +10 instead of −10,
+    which keeps face 2's number where main's kept none. Faces 0→4, 1→0, 2→2, 3→6, 4→9, 7→3, 8→7,
+    9→5 (were 0→5, 1→9, 2→3, 3→7, 4→0, 7→2, 8→6, 9→4); carried fillet_chains 0→0, 1→2 (were
+    0→1, 1→3) and fillets 0→3, 2→2 (were 0→1, 2→0), and the `questions` name them.
+  - `prismatic.step` → `prismatic_scale3.step` (every face orphaned): translation z +20 becomes
+    −20, and `fillet_groups/0`'s old position follows it (z +20 → −20); no map changes.
+- A feature note's written callout draws NX's "between" markup `<#h>` as the ASME Y14.5 between
+  symbol (↔): NIST FTC-08's `L1<#h>L2` now reads `L1↔L2` in a viewer. The semantic text keeps
+  the source's string (#516).
+- `file_api::recognise_with_evidence_file`/`_bytes` (Python `recognise_with_evidence`),
+  `file_api::evidence_file*` (`quiddity evidence`) and Python `evidence` no longer hold a second
+  copy of a STEP part's geometry when the file has master trims: the loaded part is converted to
+  its recognition form in place, as `quiddity FILE` already did. Output is unchanged (#527).
 - Recognition no longer depends on the part's placement in two ties (#504). A boss whose two
   ends are alike takes its free end from the part's face numbering, not from the file's axis
   sign. A circular face pattern whose sectors fit at more than one phase keeps the grouping
@@ -97,7 +172,10 @@ in [docs/alpha1.md](docs/alpha1.md).
   thumbwheel (frame y and z, and riser 0's height axis, origin and position), string_post (gauge
   full to orthogonal), and the fixtures golden_oriented_slots, filleted_plate_with_holes and
   parts/3f89fd15d4993366 (frame y (0, 1, 0) to (0, −1, 0), and z with it; records ordered along
-  the frame follow).
+  the frame follow). Where the roll now turns a turned part's frame off the file's axes, its
+  `body_key` and turned-profile `body_bounds` are written in the converted
+  `{origin, axes, bounds, …}` form instead of the file-axis array (spool_fits among the
+  fixtures), so a record stored from 0.7.1-rc.1 differs from a fresh one.
 - Frame inference no longer lets the material origin's ~1e-9 round-off pick a symmetric axis's
   sign or the rank of mirror-image axes: face offsets are compared on the coordinate floor's
   grid, not to 9 decimals (pump rotors, guide bar, LM8UU) (#503).

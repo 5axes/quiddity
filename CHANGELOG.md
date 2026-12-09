@@ -4,7 +4,83 @@ All notable changes to quiddity-rust and haecceity. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Alpha 1's gates and their evidence are
 in [docs/alpha1.md](docs/alpha1.md).
 
-## Unreleased
+## 0.7.1-rc.3 (2026-12-08)
+
+The third release candidate for 0.7.1, for testing. Changes from 0.7.1-rc.2 follow. No public
+Rust or Python API is removed or changed incompatibly: haecceity gains
+`measure::between_axis_values` and three `MeasureRefusal` variants (the enum is
+`non_exhaustive`), and `between` now measures from a cylindrical reference it used to refuse.
+
+**Output changes since rc.2.** Boss heights that lie exactly half-way between two published
+values read 12.06, not 12.07, on three NIST files (#563). Turned-body fingerprint sizes no longer
+depend on placement or axis sense (#562), so fingerprints stored by rc.2 or earlier can read an
+unchanged turned body as adapted: fingerprint the stored part again. Planner inclined-plane tilts
+move by at most 5e-9 (#577); the plan is unchanged. The PMI reader binding stays
+`haecceity-pmi-read/21`.
+
+### Added
+
+- `dimensioning::Input::location_direction` gives a stated location between the parallel axes
+  of two holes or pattern centres a direction when their offset spans two principal axes: the
+  offset itself, from `from` toward `to`, square to both axes (the direction
+  `haecceity::measure::between` measures a centre distance along). It was `None`, so a caller
+  could not state the centre distance between two diagonally placed holes. Offsets along one
+  principal axis, plane and datum directions, and points without a hole axis are unchanged;
+  nothing is snapped to the larger offset (#574).
+
+- `haecceity::measure::between` measures from an axis: when the reference faces are all
+  cylindrical it gives the perpendicular distance from their axis to the parallel axis of the
+  target cylinders, a centre distance between two holes, bosses or bores (`Target::Axis`). The
+  same measurement on stored values is the new `between_axis_values(from, to)`; `between_values`
+  is unchanged. New refusals `ReferenceNotOneAxis`, `AxisNotParallel` and `SameAxis`. Results
+  from flat references are unchanged; a cylindrical reference that was refused
+  `ReferenceNotFlat` now measures when its targets are cylinders (#572).
+
+### Fixed
+
+- The planner's inclined-plane tilts (`Inclined.inclination_deg`, `InclinedLevel` tilts) are read
+  on the 8-decimal grid fingerprints use. `acos` can differ by an ulp between platforms' maths
+  libraries, so a native macOS (aarch64) build and a wasm32 build gave different planner inputs
+  for the same part (30.000000000012566 against 30.000000000012562 on a hexagonal stock's 30°
+  flanks). Tilts move by at most 5e-9, e.g. to exactly 30; the plan is unchanged (#577).
+
+- A turned body's profile no longer depends on where the part sits. A torus face whose range
+  ends within round-off of an axial turning point was cut there, leaving a zero-sweep sliver arc
+  that one placement had and another did not (or had at the other end), so a translation or
+  rotation changed the profile's segments and its fingerprint sizes. A turning point within model
+  precision of an end is now that end (#562).
+
+- A turned body's fingerprint sizes no longer depend on which way its axis points. Choosing the
+  sense to list its profile in, a reversed zero (`-0.`) compared below `0.`, so whenever the
+  first profile row was symmetric the reversed listing was taken, whichever it was: the same
+  body read with its axis the other way round listed its profile the other way round.
+  Fingerprints stored by 0.7.1-rc.2 or earlier can therefore read an unchanged turned body as
+  adapted (`sizes.profile.*`); fingerprint the stored part again (#562).
+
+- A boss whose height lies exactly half-way between two published values now rounds the same
+  wherever the part sits. Placement round-off put the length either side of the half-way point,
+  so one placement read 12.07 and another 12.06, and correspondence called the bosses adapted.
+  The length is read on the fingerprint grid before it is rounded, which publishes 12.06
+  everywhere. Boss heights change from 12.07 to 12.06 on NIST ftc_06_asme1_rd and
+  ftc_06_asme1_ap242-e2 (recognition and evidence) and stc_06_asme1_ap242-e3 (evidence) (#563).
+
+## 0.7.1-rc.2 (2026-12-08)
+
+The second release candidate for 0.7.1, for testing. Changes from 0.7.1-rc.1 follow. No public
+Rust or Python API is removed or changed incompatibly; JSON gains optional fields only.
+
+**Output changes since rc.1.** Recognition output (`quiddity FILE`, `evidence`) changes on some
+files; each change was reviewed before it merged. Every turned-body profile segment at one axial
+station now runs from low to high radius, whichever way the frame's axis points (#545).
+Mirror-flank risers meeting at a hex corner merge into one riser (#503). The dimensioning plan no
+longer reports a hole's depth as "bottom is unknown" when a specified depth states it (#560).
+Recognition, `correspond` and the planning frame no longer change with the part's placement for
+several more causes (#503, #504, #505). `Part::mesh` meshes more closed shells watertight (#510).
+Analyses stored from rc.1 can therefore differ: analyse the files again.
+
+**PMI reader binding** is now `haecceity-pmi-read/21` (was /20), since `pmi read`'s finding for
+a derived feature's explicit geometry is worded in full (#519). A PMI document read by rc.1 is
+accepted, with a finding for any item this reader reads differently.
 
 ### Added
 
@@ -28,6 +104,15 @@ in [docs/alpha1.md](docs/alpha1.md).
 
 ### Changed
 
+- `Input::from_recognition` and `from_recognition_with` no longer carry every face's master
+  integrals into the planning frame on a part with STEP master pcurves; the face masses the
+  planner reads are integrated there on demand (haecceity
+  `Part::transformed_for_recognition_view`). The input is byte-identical on the corpus and the
+  in-repo STEP fixtures, and `from_recognition_with` costs about a third less on such parts
+  (GRM-03 2.38G → 1.62G instructions) (#553). As a side effect the old path filled the
+  caller's part's master moment and mass caches; it no longer does, so a later `face_mass` on the
+  caller's part integrates afresh. On a face with no master boundary that value can differ from
+  the one the old path left, and it no longer depends on whether `from_recognition` ran first.
 - `correspond` keeps the files' own placement when it explains the change about as well as the
   best other alignment: when the identity, by the same inlier test, keeps fewer anchors than the
   best motion but at least nine-tenths of them (`Thresholds::file_placement`, 0.9) and at least
@@ -68,6 +153,23 @@ in [docs/alpha1.md](docs/alpha1.md).
 
 ### Fixed
 
+- `Part::mesh` meshes more closed shells watertight (#510). An edge running through a
+  sphere's pole or a cone's apex takes the pole as a point of its own only where a face of the
+  edge with that pole does not take a vertex of the part as it; it was added whenever the edge's end vertex was
+  more than a thousandth of the deflection from the pole, so a vertex up to a degree from a
+  sphere's pole had the point in one face's boundary only. A cone face that runs to its apex (a
+  drill point) is triangulated unrolled about the apex, in the cone's own lengths: in scaled
+  parameters the apex is a line, and triangles fanning from near it ran up a generator and
+  folded in space. And where a face's triangulation cuts off an ear of its boundary that stands
+  less than a thousandth of the deflection from its chord (a kink where an edge's end lies off
+  its curve), the chord is flipped away, so the face beyond the edge cannot use it too.
+- The dimensioning plan no longer reports a hole's `bore.depth` as conveyed with "bottom is
+  unknown" when a `specified` depth of that hole (matched as specified requirements replace
+  generated ones) states it; the specified depth is carried as before.
+- `dimensioning::Input`'s planning frame snaps its origin's near-zero components to zero, as
+  publication does: the material centroid carried last-ulp libm noise that differed between
+  native and WASM builds, breaking Draftwright's WASM/native parity on parts centred on the file
+  axes. Off-axis origins can still differ in the last ulp; #556 tracks the general fix.
 - Recognition and `correspond` no longer change under rigid motion for four more causes (#503).
   `correspond` carries a coincident copy of a feature or face (a part holding the same solid
   twice in one place: same fingerprint, same position within tolerance) to the copy of the same

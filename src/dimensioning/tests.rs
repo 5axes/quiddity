@@ -161,6 +161,41 @@ fn an_unknown_bottom_is_reported_without_inventing_a_blind_depth() {
     assert!(c.by.is_empty() && c.why.starts_with("bottom is unknown"));
 }
 #[test]
+fn a_specified_depth_states_an_unknown_bottom() {
+    // A caller's stated depth (e.g. from the file's PMI) on a hole whose bottom recognition
+    // cannot classify is carried, and the hole is no longer reported as unknown.
+    let mut i = input();
+    i.holes = vec![hole(5, 15., 15.)];
+    i.holes[0].depth = Some(5.4);
+    i.holes[0].bottom = crate::features::holes::Bottom::Unknown;
+    let unknown = |conveyed: &[Conveyed]| {
+        conveyed
+            .iter()
+            .any(|c| c.id == "dim:hole:5/bore.depth" && c.why.starts_with("bottom is unknown"))
+    };
+    assert!(unknown(&plan(&i).1));
+    let mut s = Required::new(
+        "pmi:depth".into(),
+        Kind::Size {
+            feature: "hole:5".into(),
+            role: "bore.depth".into(),
+            kind: SizeKind::Length,
+        },
+        5.4,
+        1,
+        Tolerance::General,
+    );
+    s.covers = vec!["hole:5".into()];
+    i.specified = vec![s];
+    let (required, conveyed) = plan(&i);
+    assert!(
+        required
+            .iter()
+            .any(|r| r.id == "pmi:depth" && (r.nominal - 5.4).abs() < 1e-9)
+    );
+    assert!(!unknown(&conveyed));
+}
+#[test]
 fn compound_hole_preserves_every_quantity() {
     let mut i = input();
     let mut h = hole(1, 50., 30.);
@@ -1121,6 +1156,27 @@ fn adapter_keeps_face_identity_and_part_frame_for_real_recognition() {
     }
 }
 
+// The planning frame's origin is the material centroid, a curved-face integral whose
+// transcendentals differ in the last ulp between native libm and WASM's port. On parts centred
+// on the file axes it must come out exactly zero, so the Input is identical across targets
+// (Draftwright's WASM/native parity; #556 is the general fix for off-axis origins).
+#[test]
+fn planning_origin_on_a_centred_part_is_exactly_zero() {
+    for name in ["prismatic.step", "prismatic_rot_y90.step"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let part = crate::read_step_file(&path).unwrap();
+        let i = Input::from_recognition(&part, vec![], Policy::default()).unwrap();
+        assert_eq!(
+            i.frame.origin.map(f64::to_bits),
+            [0; 3],
+            "{name}: {:?}",
+            i.frame.origin
+        );
+    }
+}
+
 #[test]
 fn principal_direction_normalizes_and_does_not_swallow_small_inclinations() {
     for (d, expected) in [
@@ -1197,6 +1253,40 @@ fn from_recognition_with_reuses_the_callers_recognition() {
         let fresh = Input::from_recognition(&part, vec![], Policy::default()).unwrap();
         assert_eq!(count() - before, 1, "{fixture}");
         assert_eq!(reused, fresh, "{fixture}");
+    }
+}
+
+#[test]
+fn the_uncarried_planning_move_gives_the_carried_moves_input() {
+    // #553: the planning frame's move no longer carries every face's master integrals. On a
+    // trimmed prismatic, turned and threaded part, and one whose step levels pass or fail on
+    // their face areas (`features::levels`' area thresholds), the input is the one the carried
+    // move gave, byte for byte, both fresh and from the caller's recognition.
+    use super::recognition::CARRY_EVERY_INTEGRAL;
+    for fixture in [
+        "tests/fixtures/prismatic.step",
+        "tests/fixtures/golden_turned_steps_and_grooves.step",
+        "tests/fixtures/ap242/specify/thumbwheel_thread_knurl.step.gz",
+        "tests/fixtures/local_steps/both_ends.step.gz",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
+        let read = || crate::read_step_file(&path).unwrap();
+        let json = |i: Input| serde_json::to_string(&i).unwrap();
+        let part = read();
+        assert!(
+            !std::ptr::eq(part.recognition_part(), &part),
+            "{fixture}: a part with STEP master pcurves"
+        );
+        CARRY_EVERY_INTEGRAL.set(true);
+        let carried = json(Input::from_recognition(&read(), vec![], Policy::default()).unwrap());
+        CARRY_EVERY_INTEGRAL.set(false);
+        let fresh = json(Input::from_recognition(&read(), vec![], Policy::default()).unwrap());
+        let recognition = crate::correspondence::recognise(&part);
+        let reused = json(
+            Input::from_recognition_with(&part, &recognition, vec![], Policy::default()).unwrap(),
+        );
+        assert_eq!(fresh, carried, "{fixture}");
+        assert_eq!(reused, carried, "{fixture}");
     }
 }
 
@@ -3128,8 +3218,36 @@ fn stated_location_direction_never_snaps_to_the_larger_offset() {
     let mut deeper = s(1);
     deeper.at[2] = 3.;
     assert_eq!(i.location_direction(&s(0), &deeper), Some([1., 0., 0.]));
-    // Diagonal holes: no direction.
-    assert_eq!(i.location_direction(&s(0), &s(2)), None);
+    // Diagonal holes: along their offset, square to their axes; never the larger offset's
+    // principal axis (#574).
+    let d = i.location_direction(&s(0), &s(2)).unwrap();
+    let len = (25f64 * 25. + 35. * 35.).sqrt();
+    assert!(
+        (d[0] - 25. / len).abs() < 1e-12 && (d[1] - 35. / len).abs() < 1e-12 && d[2] == 0.,
+        "{d:?}"
+    );
+}
+
+#[test]
+fn stated_location_between_diagonal_holes_runs_along_their_offset() {
+    // Specify's #421 pair: parallel z axes through (25, -15) and (-30, 10), 60.415 apart.
+    let mut i = input();
+    box_planes(&mut i);
+    i.holes = vec![hole(1, 25., -15.), hole(2, -30., 10.)];
+    let (a, b) = (i.holes[0].support.clone(), i.holes[1].support.clone());
+    let len = (55f64 * 55. + 25. * 25.).sqrt();
+    let d = i.location_direction(&a, &b).unwrap();
+    assert!(
+        (d[0] + 55. / len).abs() < 1e-12 && (d[1] - 25. / len).abs() < 1e-12 && d[2] == 0.,
+        "{d:?}"
+    );
+    // From the other end: the same line, the other way.
+    let back = i.location_direction(&b, &a).unwrap();
+    assert!((0..3).all(|k| (back[k] + d[k]).abs() < 1e-12), "{back:?}");
+    // A hole to a point with no axis (here a pattern-less support at a diagonal): still none.
+    let mut point = b.clone();
+    point.feature = "point:0".into();
+    assert_eq!(i.location_direction(&a, &point), None);
 }
 
 #[test]
@@ -3623,4 +3741,21 @@ fn without_a_datum_a_flat_maximum_end_is_the_origin_over_a_curved_minimum_cgb203
             (end.into(), "plane:148".into(), 134.009),
         ]
     );
+}
+
+#[test]
+fn an_inclined_planes_tilt_is_read_on_the_fingerprint_grid() {
+    // The hexagon's flanks are 30° to the axis. `acos` gives 30.000000000012566 on native
+    // macOS (aarch64) and 30.000000000012562 on wasm32, so the tilt is read on the 8-decimal
+    // grid (#577).
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/golden_polygonal_stock.step");
+    let part = crate::read_step_file(&path).unwrap();
+    let i = Input::from_recognition(&part, vec![], Policy::default()).unwrap();
+    let tilts: Vec<f64> = i
+        .inclined
+        .iter()
+        .filter_map(|p| p.inclination_deg)
+        .collect();
+    assert_eq!(tilts, [30.; 4]);
 }

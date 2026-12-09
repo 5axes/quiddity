@@ -199,7 +199,7 @@ as `Conveyed` with an empty `by` and `why = "deferred: owned by <family> (later 
 (or `"deferred: <reason>"` when the deferral carries one, e.g. an inclined plane);
 these records promise no surviving requirement. An empty `by` means either such a
 deferral or a quantity that is not established: a depth whose bottom is unknown
-(`why` starts `bottom is unknown`), a location with no physical support (`why` starts
+(`why` starts `bottom is unknown`; not reported when a `specified` depth of that hole states it), a location with no physical support (`why` starts
 `no physical support`), or a zero-length location, whose target lies on its origin's station
 (`why` starts `zero length`), or a hole on a round outline's axis (`why` starts `on the axis:`). A zero-length station walk cannot convey a requirement, and a member
 location without a nonempty pattern proof stays required. Their typed metadata is in
@@ -214,8 +214,12 @@ their ends are among the supports. `Input::location_direction(&from, &to)` gives
 stated location measures along by the rule `plan` uses: the normal of the principal (`planes`,
 `ends`, step heights) or inclined plane it measures from, else to; between holes or pattern
 centres, the single principal axis their offset spans once the (common, principal) hole axis is
-removed. It returns `None` when the offset is zero or spans two axes, or the axes differ: it never
-snaps to the larger offset, so the caller reports such a location rather than guessing.
+removed. Between two such parallel axes whose offset spans two principal axes, it gives that
+offset itself, from `from` toward `to`, square to both axes: the direction a centre distance is
+measured along (`haecceity::measure::between`); `plan` never states such a location itself. It
+returns `None` when the offset is zero, or spans two axes without an axis at each end, or the
+axes differ: it never snaps to the larger offset, so the caller reports such a location rather
+than guessing.
 
 `Required::dimension_kind(resolve)` returns haecceity's `pmi::DimensionKind` using a
 consumer-supplied feature-arena resolver. Planner string ids never pretend to be

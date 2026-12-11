@@ -719,6 +719,7 @@ impl Reader<'_> {
             SurfaceKind::Conical(c) => &c.position,
             SurfaceKind::Spherical(s) => &s.position,
             SurfaceKind::Toroidal(t) => &t.position,
+            SurfaceKind::DegenerateToroidal(t) => &t.position,
             _ => return Ok(None),
         };
         let m::Axis2Placement3dRef::Axis2Placement3d(id) = position else {
@@ -787,6 +788,8 @@ impl Reader<'_> {
                     radius: s.radius * mm,
                 }))
             }
+            // Measured on its outer sheet; an inner-sheet (spindle) face is left unresolved
+            // (`off_selected_sheet`, #613).
             SurfaceKind::Toroidal(t) => {
                 Ok(self.placement(&t.position)?.map(|frame| Surface::Torus {
                     frame,
@@ -806,9 +809,19 @@ impl Reader<'_> {
             SurfaceKind::Bezier(_) => self.freeform(face, "BEZIER"),
             SurfaceKind::LinearExtrusion(_) => self.freeform(face, "EXTRUSION"),
             SurfaceKind::Revolution(_) => self.freeform(face, "REVOLUTION"),
-            // step-io 0.3 adds these conversions independently of conic support.
-            // Preserve haecceity's existing unresolved-surface behaviour for them.
-            SurfaceKind::Offset(_) | SurfaceKind::DegenerateToroidal(_) => Ok(None),
+            // The same torus, on its outer sheet (major + minor·cos v ≥ 0). An inner-sheet face,
+            // or `select_outer` false, is left unresolved (`off_selected_sheet`, once the face's
+            // edges are read).
+            SurfaceKind::DegenerateToroidal(t) => {
+                Ok(self.placement(&t.position)?.map(|frame| Surface::Torus {
+                    frame,
+                    major: t.major_radius * mm,
+                    minor: t.minor_radius * mm,
+                }))
+            }
+            // step-io 0.3 adds this conversion independently of conic support.
+            // Preserve haecceity's existing unresolved-surface behaviour for it.
+            SurfaceKind::Offset(_) => Ok(None),
             _ => self.freeform(face, "OTHER"),
         }
     }
@@ -2368,8 +2381,9 @@ fn build_any(
     // with the placed definition it belongs to.
     let mut shells = Vec::new();
     let mut instance_of: Vec<Option<usize>> = Vec::new();
-    // Void shells each instance declares (`BREP_WITH_VOIDS`), indexed like `instance_of`.
-    let mut declared_voids: Vec<usize> = Vec::new();
+    // Face counts of the void shells each instance declares (`BREP_WITH_VOIDS`), in order after
+    // its outer shell's faces, indexed like `instance_of`.
+    let mut declared_voids: Vec<Vec<usize>> = Vec::new();
     let (mut instances, mut placed) = (Vec::new(), Vec::new());
     let mut placement_paths = PlacementPaths::default();
     for root in scene.root_definitions() {
@@ -2389,13 +2403,16 @@ fn build_any(
     for (solid, placement, def) in instances {
         // The outer shell, then each void shell (whose faces face inward, hence the flip).
         let mut faces: Vec<(StepFace<'_>, bool)> = solid.faces().map(|f| (f, false)).collect();
+        let mut voids = Vec::new();
         for (shell, orientation) in solid.voids() {
             let flip = orientation == step_io::Orientation::Reversed;
+            let before = faces.len();
             faces.extend(shell.faces().map(|f| (f, flip)));
+            voids.push(faces.len() - before);
         }
         shells.push((true, placement, faces, instance_of.len()));
         instance_of.push(def);
-        declared_voids.push(solid.voids().count());
+        declared_voids.push(voids);
     }
     let rg = model.ref_graph();
     for index in reachable_surface_models(model, &rg) {
@@ -2414,7 +2431,7 @@ fn build_any(
         for (placement, def) in placements {
             let instance = instance_of.len();
             instance_of.push(def);
-            declared_voids.push(0);
+            declared_voids.push(Vec::new());
             for shell in &sbsm.sbsm_boundary {
                 let faces = match shell {
                     m::ShellRef::OpenShell(i) => {
@@ -2491,7 +2508,7 @@ fn build_any(
     let (mut out_faces, mut edges_out, mut solids) = (Vec::new(), Vec::new(), Vec::new());
     let (mut unresolved_faces, mut unresolved_edges) = (Vec::new(), Vec::new());
     let (mut face_sources, mut edge_sources) = (Vec::new(), Vec::new());
-    let mut solid_voids: Vec<usize> = Vec::new();
+    let mut solid_voids: Vec<Vec<usize>> = Vec::new();
     let mut line_directions = std::collections::BTreeMap::new();
     let mut conics = std::collections::BTreeMap::new();
     let mut pcurve_splines = Vec::new();
@@ -2654,7 +2671,9 @@ fn build_any(
             }
             members.push(out_faces.len());
             // A surface no form resolves stays in the part, unevaluable, and is recorded.
-            let surface = reader.surface(&face)?.unwrap_or_else(|| {
+            let read = reader.surface(&face)?;
+            let off_sheet = off_selected_sheet(&face, &read, &loops, &edges_out);
+            let surface = read.filter(|_| !off_sheet).unwrap_or_else(|| {
                 unresolved_faces.push(out_faces.len());
                 Surface::Other { kind: "UNRESOLVED" }
             });
@@ -2695,6 +2714,7 @@ fn build_any(
                 let mut native = placed_face.clone();
                 native.surface = native_reader
                     .surface(&face)?
+                    .filter(|_| !off_sheet)
                     .unwrap_or(Surface::Other { kind: "UNRESOLVED" });
                 let bounds: Vec<_> = face.bounds().collect();
                 for (i, lp) in native.loops.iter_mut().enumerate() {
@@ -2726,7 +2746,7 @@ fn build_any(
         vertex_count += vertex_index.len();
         if is_solid {
             solids.push(Solid { faces: members });
-            solid_voids.push(declared_voids[instance]);
+            solid_voids.push(declared_voids[instance].clone());
         }
     }
     if out_faces.is_empty() {
@@ -3786,6 +3806,54 @@ impl Component {
             definition,
         }
     }
+}
+
+/// Whether a torus face cannot be read as its torus: a `DEGENERATE_TOROIDAL_SURFACE` with
+/// `select_outer` false (the inner sheet, which the torus integrator does not measure), or a
+/// `TOROIDAL_SURFACE` or `DEGENERATE_TOROIDAL_SURFACE` with some edge sample nearer the inner sheet
+/// than the outer (#598, #613). The outer sheet (major + minor·cos v ≥ 0) is
+/// (ρ − major)² + z² = minor², the inner (ρ + major)² + z² = minor²; the inner exists only when
+/// minor ≥ major, and the two meet only on the axis.
+fn off_selected_sheet(
+    face: &StepFace<'_>,
+    surface: &Option<Surface>,
+    loops: &[Loop],
+    edges: &[Edge],
+) -> bool {
+    let select_outer = match face.surface().kind() {
+        SurfaceKind::DegenerateToroidal(t) => t.select_outer,
+        SurfaceKind::Toroidal(_) => true,
+        _ => return false,
+    };
+    let Some(Surface::Torus {
+        frame,
+        major,
+        minor,
+    }) = surface
+    else {
+        return false;
+    };
+    if !select_outer {
+        return true;
+    }
+    if minor < major {
+        return false;
+    }
+    // A sample nearer the inner sheet than the outer is on the inner one, even when the edge
+    // curve sits off the surface (B-spline intersection edges can be 1e-5 away); the small
+    // margin only keeps rounding on the outer sheet from counting.
+    let margin = 1e-12 * minor.max(1.0);
+    let sheet = |p: V3, sign: f64| {
+        let q = geom::sub(p, frame.origin);
+        let z = geom::dot(q, frame.z);
+        let rho = geom::norm(geom::sub(q, geom::scale(frame.z, z)));
+        ((rho - sign * major).hypot(z) - minor).abs()
+    };
+    loops
+        .iter()
+        .flat_map(|lp| &lp.edges)
+        .flat_map(|&(i, _)| &edges[i].samples)
+        .any(|&p| sheet(p, -1.0) + margin < sheet(p, 1.0))
 }
 
 #[cfg(test)]

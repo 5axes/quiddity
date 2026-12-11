@@ -1,0 +1,289 @@
+//! The side net (#591): a face whose integrated region is not the one its file describes is
+//! refused, with every integral over it. Built in code: a ring-torus wedge, revolved by θ about
+//! z, closed by two disks. Its volume is θRπr² and its area θR·2πr + 2πr².
+use haecceity::Part;
+use std::f64::consts::PI;
+
+const MAJOR: f64 = 3.0;
+const MINOR: f64 = 1.0;
+
+fn wedge_text(theta: f64) -> String {
+    let (s, c) = theta.sin_cos();
+    let p = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
+    let (big, small) = (MAJOR, MINOR);
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\n\
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+#1=APPLICATION_CONTEXT('');\n#2=PRODUCT_CONTEXT('',#1,'mechanical');\n#3=PRODUCT('p','p','',(#2));\n\
+#4=PRODUCT_DEFINITION_FORMATION('','',#3);\n#5=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
+#6=PRODUCT_DEFINITION('design','',#4,#5);\n#7=PRODUCT_DEFINITION_SHAPE('','',#6);\n\
+#8=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n#9=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n\
+#10=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n\
+#11=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-7),#8,'distance_accuracy_value','');\n\
+#12=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#11)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#8,#9,#10)) REPRESENTATION_CONTEXT('','3D'));\n\
+#19=CARTESIAN_POINT('',{v0});\n#20=CARTESIAN_POINT('',(0.,0.,0.));\n#21=VERTEX_POINT('',#19);\n\
+#22=DIRECTION('',(0.,0.,1.));\n#23=DIRECTION('',(1.,0.,0.));\n\
+#24=AXIS2_PLACEMENT_3D('',#20,#22,#23);\n#25=TOROIDAL_SURFACE('',#24,{big:?},{small:?});\n\
+#30=DIRECTION('',(0.,-1.,0.));\n#31=AXIS2_PLACEMENT_3D('',#20,#30,#23);\n#32=PLANE('',#31);\n\
+#33=CARTESIAN_POINT('',({big:?},0.,0.));\n\
+#35=AXIS2_PLACEMENT_3D('',#33,#30,#23);\n#36=CIRCLE('',#35,{small:?});\n#37=EDGE_CURVE('',#21,#21,#36,.T.);\n\
+#38=CARTESIAN_POINT('',{v1});\n#39=VERTEX_POINT('',#38);\n\
+#40=DIRECTION('',{ne});\n#41=DIRECTION('',{er});\n#42=AXIS2_PLACEMENT_3D('',#20,#40,#41);\n#43=PLANE('',#42);\n\
+#44=CARTESIAN_POINT('',{centre});\n\
+#46=AXIS2_PLACEMENT_3D('',#44,#40,#41);\n#47=CIRCLE('',#46,{small:?});\n#48=EDGE_CURVE('',#39,#39,#47,.T.);\n\
+#50=ORIENTED_EDGE('',*,*,#37,.T.);\n#51=EDGE_LOOP('',(#50));\n#52=FACE_OUTER_BOUND('',#51,.T.);\n\
+#53=ADVANCED_FACE('start',(#52),#32,.T.);\n\
+#54=ORIENTED_EDGE('',*,*,#48,.T.);\n#55=EDGE_LOOP('',(#54));\n#56=FACE_OUTER_BOUND('',#55,.T.);\n\
+#57=ADVANCED_FACE('end',(#56),#43,.T.);\n\
+#58=ORIENTED_EDGE('',*,*,#37,.F.);\n#59=ORIENTED_EDGE('',*,*,#48,.F.);\n#60=EDGE_LOOP('',(#58,#59));\n\
+#61=FACE_OUTER_BOUND('',#60,.T.);\n#62=ADVANCED_FACE('torus',(#61),#25,.T.);\n\
+#63=CLOSED_SHELL('',(#53,#57,#62));\n#64=MANIFOLD_SOLID_BREP('',#63);\n\
+#65=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#24,#64),#12);\n#66=SHAPE_DEFINITION_REPRESENTATION(#7,#65);\n\
+ENDSEC;\nEND-ISO-10303-21;\n",
+        ne = p([-s, c, 0.0]),
+        er = p([c, s, 0.0]),
+        centre = p([big * c, big * s, 0.0]),
+        v0 = p([big + small, 0.0, 0.0]),
+        v1 = p([(big + small) * c, (big + small) * s, 0.0]),
+    )
+}
+
+/// The wedge's (volume, area).
+fn exact(theta: f64) -> (f64, f64) {
+    let disk = PI * MINOR * MINOR;
+    (
+        theta * MAJOR * disk,
+        theta * MAJOR * 2.0 * PI * MINOR + 2.0 * disk,
+    )
+}
+
+/// The wedge as read, and the index of its torus face.
+fn wedge(theta: f64) -> (Part, usize) {
+    let part = haecceity::read_step(wedge_text(theta).as_bytes()).unwrap();
+    assert!(part.input_repairs().is_empty());
+    let torus = part
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, haecceity::geom::Surface::Torus { .. }))
+        .unwrap();
+    (part, torus)
+}
+
+/// The same topology and geometry, built afresh after `edit` (no import repair).
+fn edited(theta: f64, edit: impl FnOnce(&mut Part, usize)) -> (Part, usize) {
+    let (mut part, torus) = wedge(theta);
+    edit(&mut part, torus);
+    (Part::new(part.faces, part.edges, part.solids), torus)
+}
+
+fn close(context: &str, got: f64, want: f64) {
+    assert!(
+        (got - want).abs() <= 1e-9 * want.abs().max(1.0),
+        "{context}: {got} vs {want}"
+    );
+}
+
+fn assert_answers(context: &str, part: &Part, (volume, area): (f64, f64)) {
+    for face in 0..part.faces.len() {
+        assert_eq!(part.net_refusal(face), None, "{context}: face {face}");
+    }
+    let (v, a) = part.solid_mass(0).expect(context);
+    close(&format!("{context}: volume"), v, volume);
+    close(&format!("{context}: area"), a, area);
+    assert!(part.volume_centroid().is_some(), "{context}: centroid");
+    assert!(part.solid_inertia(0).is_some(), "{context}: inertia");
+}
+
+/// The face is refused, and so is every integral over it.
+fn assert_refused(context: &str, part: &Part, face: usize, why: &str) {
+    assert_eq!(part.net_refusal(face), Some(why), "{context}");
+    assert_eq!(part.face_mass(face), None, "{context}: face mass");
+    assert_eq!(part.face_moments(face), None, "{context}: face moments");
+    assert_eq!(part.solid_mass(0), None, "{context}: solid mass");
+    assert_eq!(part.volume_centroid(), None, "{context}: centroid");
+    assert!(part.solid_inertia(0).is_none(), "{context}: inertia");
+}
+
+/// Sign test: a closed face, not anchored by a seam, must be integrated over the side its own
+/// sense and loops give, and that side must be the shell's. A torus whose sense alone is
+/// flipped, or whose loop alone is written backwards (its rim edges used as the disks use
+/// them), contradicts the shell: the complement is a valid region on a torus, so the face is
+/// refused rather than answered either way.
+#[test]
+fn a_closed_face_against_its_loops_is_refused() {
+    for theta in [0.4 * PI, PI / 2.0] {
+        let (part, _) = wedge(theta);
+        assert_answers(&format!("θ = {theta} as written"), &part, exact(theta));
+        let (part, torus) = edited(theta, |part, torus| {
+            part.faces[torus].reversed = !part.faces[torus].reversed;
+        });
+        assert_refused(&format!("θ = {theta}"), &part, torus, "complement");
+        let (part, torus) = edited(theta, |part, torus| {
+            let lp = &mut part.faces[torus].loops[0].edges;
+            lp.reverse();
+            for (_, forward) in lp.iter_mut() {
+                *forward = !*forward;
+            }
+        });
+        assert_refused(
+            &format!("θ = {theta}, loop backwards"),
+            &part,
+            torus,
+            "complement",
+        );
+    }
+    // From a half turn up, the torus face of this file (its seam on the start disk) is
+    // integrated over the other part of the ring: 6.43 for the 270° wedge's 44.41. The face
+    // takes the side its loops do not give, and is refused.
+    for theta in [PI, 1.5 * PI] {
+        let (part, torus) = wedge(theta);
+        assert_refused(
+            &format!("θ = {theta} as written"),
+            &part,
+            torus,
+            "complement",
+        );
+    }
+}
+
+/// Shell polarity: where the open faces oppose their loops, turning a closed face's sense alone
+/// turns its region to the complement, so no reading of the file makes the shell whole. With
+/// the disks' senses flipped, or every sense, the torus face is refused, whichever side its
+/// integration took (the 90° wedge's own side, the 270° wedge's complement).
+#[test]
+fn a_closed_face_in_an_inverted_shell_is_refused() {
+    for theta in [PI / 2.0, 1.5 * PI] {
+        for all in [false, true] {
+            let (part, torus) = edited(theta, |part, torus| {
+                for (f, face) in part.faces.iter_mut().enumerate() {
+                    face.reversed ^= all || f != torus;
+                }
+            });
+            let context = format!("θ = {theta}, every sense flipped: {all}");
+            assert_refused(&context, &part, torus, "complement");
+        }
+    }
+}
+
+fn fixture(name: &str) -> Part {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/side_net")
+        .join(name);
+    haecceity::read_step_file(&path).unwrap()
+}
+
+/// Seam anchors: a seamed torus band's region is fixed by its seam, so its loop reading is
+/// its own, not outvoted by the shell's parity. Bands written backwards keep the sphere caps
+/// they meet read as written: three bands against two caps in a void, two against two alone.
+#[test]
+fn seamed_faces_fix_their_loop_readings() {
+    let bead = 207.914_783_918_743_1;
+    for (name, volume) in [
+        ("vd_b3_back.step", 1000.0 - bead),
+        ("bead_backAB.step", bead),
+    ] {
+        let part = fixture(name);
+        for face in 0..part.faces.len() {
+            assert_eq!(part.net_refusal(face), None, "{name}: face {face}");
+        }
+        let (v, _) = part.solid_mass(0).expect(name);
+        assert!(
+            (v - volume).abs() <= 1e-6 * volume,
+            "{name}: {v} vs {volume}"
+        );
+    }
+}
+
+/// A declared void never adds volume (#607). `void_b3_back.step` is `vd_b3_back.step` with the
+/// void's faces already reversed under the same `ORIENTED_CLOSED_SHELL .F.` (ISO 10303-59
+/// `wrongly_oriented_void`): read naively, box plus bead. Its faces proved inward, the void is
+/// read as if the sense were `.T.`, a recorded repair giving the standard file's B-rep exactly.
+#[test]
+fn a_wrongly_oriented_void_is_reversed() {
+    let standard = fixture("vd_b3_back.step");
+    let inward = fixture("void_b3_back.step");
+    assert!(standard.input_repairs().is_empty());
+    assert_eq!(
+        inward.input_repairs(),
+        ["solid 0: wrongly oriented void shell reversed"]
+    );
+    assert!(inward.same_brep(&standard));
+    let volume = 1000.0 - 207.914_783_918_743_1;
+    for part in [&standard, &inward] {
+        let (v, _) = part.solid_mass(0).unwrap();
+        assert!((v - volume).abs() <= 1e-6 * volume, "{v} vs {volume}");
+    }
+}
+
+/// A volume that cannot be honoured is refused everywhere (#607). `ball_wrong.step`: a 40 mm box
+/// whose spherical void (r = 7, one seam-and-pole face) faces into the material and cannot be
+/// proved inward, so the void would add volume. `inv_c.step`: the box's outer shell faces
+/// inward, with one void facing inward and one outward; no repair applies (the void repair
+/// needs an outward outer shell) and the signed volume stays negative. `m3_135.step`: a cube
+/// void with three of its six faces flipped, each with its wires, whose signed volume is about
+/// zero, so it would subtract nothing.
+#[test]
+fn an_unrepaired_void_or_negative_volume_is_refused() {
+    for name in ["ball_wrong.step", "inv_c.step", "m3_135.step"] {
+        let part = fixture(name);
+        assert!(part.input_repairs().is_empty(), "{name}");
+        assert!(part.solid_volume_refused(0), "{name}");
+        assert_eq!(part.solid_mass(0), None, "{name}");
+        assert!(part.solid_inertia(0).is_none(), "{name}");
+        assert_eq!(part.volume_centroid(), None, "{name}");
+    }
+}
+
+/// A solid read from a file that still measures negative after the import's repairs is refused
+/// (#610), with or without voids: `bs1_flip.step`, a B-spline cap whose sense alone is flipped,
+/// bounds the other side of its circle facing inward, and the import cannot prove it inverted.
+/// `bs-1_flip.step` is the same flip of the larger cap: what it bounds, the small cap below
+/// z = −1 facing inward, is proved inverted and repaired, so it answers that cap's volume.
+/// A copy whose senses and wires are turned after import keeps its signed volume.
+#[test]
+fn a_negative_solid_as_read_is_refused() {
+    let part = fixture("bs1_flip.step");
+    assert!(part.input_repairs().is_empty());
+    assert!(part.solid_volume_refused(0));
+    assert_eq!(part.solid_mass(0), None);
+    assert!(part.solid_inertia(0).is_none());
+    assert_eq!(part.volume_centroid(), None);
+    let part = fixture("bs-1_flip.step");
+    assert_eq!(
+        part.input_repairs(),
+        ["solid 0: inverted closed shell repaired"]
+    );
+    let cap = PI * 1.0 * 1.0 * (3.0 * 2.0 - 1.0) / 3.0;
+    assert!((part.solid_mass(0).unwrap().0 - cap).abs() < 1e-9 * cap);
+    let mut flipped = part.transformed(&haecceity::step::IDENTITY).unwrap();
+    for face in &mut flipped.faces {
+        face.reversed = !face.reversed;
+        for lp in &mut face.loops {
+            lp.edges.reverse();
+            for (_, forward) in &mut lp.edges {
+                *forward = !*forward;
+            }
+        }
+    }
+    assert!((flipped.solid_mass(0).unwrap().0 + cap).abs() < 1e-9 * cap);
+    // A seam-fixed spindle-torus face whose sense alone is flipped: the anchor checks its sense
+    // against the shell, also where the volume stays positive (`cyl_apple_F`).
+    for name in ["ho_TOR_T_F.step", "cyl_apple_F.step"] {
+        assert_eq!(fixture(name).solid_mass(0), None, "{name}");
+    }
+    let whole = 90.0 * PI + 42.643_139_347_679_615;
+    assert!((fixture("cyl_apple_T.step").solid_mass(0).unwrap().0 - whole).abs() < 1e-9 * whole);
+}
+
+/// Mixed senses: open faces sharing edges with opposite sides contradict each other. A box
+/// with one face's sense flipped (volume 4 for 6, read naively) refuses the odd face.
+#[test]
+fn an_open_face_against_its_shell_is_refused() {
+    let part = fixture("box_flip1.step");
+    let odd: Vec<_> = (0..part.faces.len())
+        .filter(|&f| part.net_refusal(f).is_some())
+        .collect();
+    assert_eq!(odd.len(), 1);
+    assert_eq!(part.net_refusal(odd[0]), Some("sense"));
+    assert_eq!(part.solid_mass(0), None);
+}

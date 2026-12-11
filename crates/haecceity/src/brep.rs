@@ -396,6 +396,10 @@ pub(super) struct FaceCache {
     pub(super) domain: OnceLock<Option<FaceDomain>>,
     pub(super) bounds: OnceLock<Bounds>,
     pub(super) mass: OnceLock<super::mass::FaceMass>,
+    /// The loop directions the integration publishing `mass` applied (#591).
+    pub(super) sides: OnceLock<super::mass::Recorded>,
+    /// The side net's verdict on the published mass ([`Part::net_refusal`]).
+    pub(super) net: OnceLock<Option<&'static str>>,
     pub(super) sphere_patch: OnceLock<Option<Box<super::mass::SpherePatch>>>,
     pub(super) moments: OnceLock<Option<super::mass::FaceMoments>>,
     pub(super) raw_moments: OnceLock<super::mass::RawMoments>,
@@ -542,8 +546,12 @@ pub struct Part {
     face_sources: Vec<Source>,
     edge_sources: Vec<Source>,
     input_repairs: Vec<String>,
-    // Void shells each solid declares in the file (`BREP_WITH_VOIDS`); empty for built parts.
-    declared_voids: Vec<usize>,
+    // Face counts of the void shells each solid declares in the file (`BREP_WITH_VOIDS`), whose
+    // faces end the solid's face list in that order; empty for built parts.
+    declared_voids: Vec<Vec<usize>>,
+    // Each face's sense as STEP import left it, after its orientation repairs; empty for built
+    // parts. A solid whose faces still carry these senses is the file's, as read (#610).
+    file_senses: Vec<bool>,
     // STEP LINE direction ratios before normalisation, for reader-equivalent rotations.
     line_directions: std::collections::BTreeMap<usize, V3>,
     conics: std::collections::BTreeMap<usize, geom::Conic>,
@@ -579,6 +587,8 @@ pub struct Part {
     pub(super) integral_origin: Option<super::mass::IntegralOrigin>,
     pub(super) integral_reference: OnceLock<Option<(V3, f64)>>,
     pub(super) solid_inertias: super::mass::SolidInertiaCache,
+    /// The side net's loop readings and solid polarities.
+    pub(super) net: super::mass::NetCache,
 }
 
 impl Part {
@@ -624,6 +634,7 @@ impl Part {
             edge_sources: Vec::new(),
             input_repairs: Vec::new(),
             declared_voids: Vec::new(),
+            file_senses: Vec::new(),
             line_directions: Default::default(),
             conics: Default::default(),
             pcurve_splines: Vec::new(),
@@ -648,6 +659,7 @@ impl Part {
             integral_origin: None,
             integral_reference: OnceLock::new(),
             solid_inertias: OnceLock::new(),
+            net: Default::default(),
         }
     }
 
@@ -664,6 +676,7 @@ impl Part {
         part.edge_sources = self.edge_sources.clone();
         part.input_repairs = self.input_repairs.clone();
         part.declared_voids = self.declared_voids.clone();
+        part.file_senses = self.file_senses.clone();
         part.line_directions = self.line_directions.clone();
         part.conics = self.conics.clone();
         part.pcurve_splines = self.pcurve_splines.clone();
@@ -733,6 +746,7 @@ impl Part {
             return self;
         }
         self.cache = self.faces.iter().map(|_| FaceCache::default()).collect();
+        self.net = Default::default();
         self.boundary_policy = super::mass::BoundaryPolicy::Recognition;
         self.integral_origin = self
             .integral_origin
@@ -785,6 +799,9 @@ impl Part {
             }
         }
         part.face_sources = reorder(&self.face_sources, order);
+        if !self.file_senses.is_empty() {
+            part.file_senses = reorder(&self.file_senses, order);
+        }
         part.native_faces = reorder(&self.native_faces, order);
         part.pcurve_splines = reorder(&self.pcurve_splines, order);
         if let Some(origin) = &self.integral_origin {
@@ -818,7 +835,13 @@ impl Part {
         Some(part)
     }
 
-    pub(super) fn repair_import_orientation(mut self) -> Self {
+    pub(super) fn repair_import_orientation(self) -> Self {
+        let mut part = self.repair_import_senses();
+        part.file_senses = part.faces.iter().map(|f| f.reversed).collect();
+        part
+    }
+
+    fn repair_import_senses(mut self) -> Self {
         if self.measure_trims.is_empty() {
             return self.repair_inverted_shells();
         }
@@ -1044,6 +1067,7 @@ impl Part {
         part.edge_sources = self.edge_sources.clone();
         part.input_repairs = self.input_repairs.clone();
         part.declared_voids = self.declared_voids.clone();
+        part.file_senses = self.file_senses.clone();
         part.line_directions = self.line_directions.clone();
         part.conics = self.conics.clone();
         part.pcurve_splines = self.pcurve_splines.clone();
@@ -1345,17 +1369,52 @@ impl Part {
         self
     }
 
-    pub(super) fn with_declared_voids(mut self, voids: Vec<usize>) -> Self {
+    pub(super) fn with_declared_voids(mut self, voids: Vec<Vec<usize>>) -> Self {
         assert_eq!(voids.len(), self.solids.len());
         self.declared_voids = voids;
         self
+    }
+
+    /// Whether solid *solid* is as STEP import left it: read from a file, its faces' senses
+    /// unchanged since the import's orientation repairs (#610). False for built parts.
+    pub(super) fn solid_as_read(&self, solid: usize) -> bool {
+        !self.file_senses.is_empty()
+            && self.solids[solid]
+                .faces
+                .iter()
+                .all(|&f| self.file_senses.get(f) == Some(&self.faces[f].reversed))
     }
 
     /// The void shells solid *solid* declares in the file (`BREP_WITH_VOIDS`); 0 for a solid
     /// of one outer shell and for a part not read from a file. Unlike [`Part::shell_count`] this
     /// is what the file states, not a count of edge-connected face groups.
     pub fn declared_void_shells(&self, solid: usize) -> usize {
-        self.declared_voids.get(solid).copied().unwrap_or(0)
+        self.declared_voids.get(solid).map_or(0, Vec::len)
+    }
+
+    /// The faces of solid *solid* outside its declared void shells: its outer shell.
+    pub(super) fn declared_outer_faces(&self, solid: usize) -> &[usize] {
+        let faces = &self.solids[solid].faces;
+        let voids: usize = self.declared_voids.get(solid).map_or(0, |v| v.iter().sum());
+        &faces[..faces.len().saturating_sub(voids)]
+    }
+
+    /// The faces of each void shell solid *solid* declares, in file order.
+    pub(super) fn declared_void_faces(&self, solid: usize) -> Vec<&[usize]> {
+        let Some(counts) = self.declared_voids.get(solid) else {
+            return Vec::new();
+        };
+        let faces = &self.solids[solid].faces;
+        let Some(mut at) = faces.len().checked_sub(counts.iter().sum()) else {
+            return Vec::new();
+        };
+        counts
+            .iter()
+            .map(|&n| {
+                at += n;
+                &faces[at - n..at]
+            })
+            .collect()
     }
 
     /// The file instance face *face* was read from; `None` for a part not read from a file.
@@ -1443,13 +1502,22 @@ impl Part {
     }
 
     pub(super) fn record_inverted_shell_repair(&mut self, solid: usize, reverse_wires: bool) {
+        let faces = self.solids[solid].faces.clone();
+        self.reverse_faces(&faces, reverse_wires);
+        self.record_input_repair(format!("solid {solid}: inverted closed shell repaired"));
+    }
+
+    pub(super) fn record_input_repair(&mut self, repair: String) {
+        self.input_repairs.push(repair);
+    }
+
+    /// Reverse *faces*, and their wires with them if *reverse_wires*.
+    pub(super) fn reverse_faces(&mut self, faces: &[usize], reverse_wires: bool) {
         self.integral_origin = None;
         self.solid_inertias = OnceLock::new();
-        self.input_repairs
-            .push(format!("solid {solid}: inverted closed shell repaired"));
         // Domains can use the face sense to choose a periodic band; no derived answer from
         // the input orientation may survive the repair.
-        for &f in &self.solids[solid].faces {
+        for &f in faces {
             self.faces[f].reversed = !self.faces[f].reversed;
             if reverse_wires {
                 for lp in &mut self.faces[f].loops {
@@ -1461,6 +1529,7 @@ impl Part {
             }
             self.cache[f] = FaceCache::default();
         }
+        self.net = Default::default();
         self.bad_faces = OnceLock::new();
         self.ray_face_boxes = OnceLock::new();
         self.ray_edges = OnceLock::new();
@@ -1482,6 +1551,7 @@ impl Part {
                 part.cache[f] = FaceCache::default();
             }
             part.solid_inertias = OnceLock::new();
+            part.net = Default::default();
             part.bad_faces = OnceLock::new();
             part.ray_face_boxes = OnceLock::new();
             part.ray_edges = OnceLock::new();

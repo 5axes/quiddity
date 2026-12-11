@@ -75,3 +75,30 @@ its vertex cap, unconverged, as in 0.6.0; `an_unconverged_ribbon_is_meshed_once`
 quiddity corpus (Apache-2.0), cut down to one face: a cap of radius 57.25 mm from z = 16
 to the pole at z = 18, closed by a seam meridian. Its seam circle's start vertex lies a
 rounding error short of a turn, which once meshed the whole sphere (#501).
+
+## Side net (#591)
+
+`side_net/*.step` are synthetic analytic solids written by small Python generators in the
+PR #605 review, no third-party geometry. `bead_backAB.step` is a bead (two sphere caps,
+two seamed torus bands, both bands written backwards as OpenCascade writes them),
+volume 207.9147839…; `vd_b3_back.step` is a 10 mm box with that bead (three bands) as a
+void, volume 1000 − 207.9147839…; `box_flip1.step` is a 1 × 2 × 3 box whose top face sense
+alone is flipped (read naively, volume 4 instead of 6). `void_b3_back.step` (#607) is
+`vd_b3_back.step` with the void's faces and wires reversed under the same
+`ORIENTED_CLOSED_SHELL .F.`, from the same review's generator (read naively, 1000 + bead). `ball_wrong.step`
+and `inv_c.step` come from the #607 review's generator (`gen.py`, synthetic): a 40 mm box
+with a spherical void (r = 7) facing into the material, and the box with its outer shell
+inward and two cube voids (10 mm facing inward, 6 mm outward); read naively 65436.76 and
+−63216 for 62563.24 and 62784. `m3_135.step`, from the same review's `gen3.py`, is the box
+with a 10 mm cube void (centre (1, 2, 3)) three of whose faces are flipped with their wires;
+read naively 64200 for 63000. `bs1_flip.step` and `bs-1_flip.step` (#610) come from the #605
+review's `bsph.py` (synthetic): a rational B-spline sphere (r = 2) cut by the plane z = 1
+or z = −1, whose cap's sense alone is flipped, so it bounds the other side of its circle.
+`bs1_flip` is then the cap below z = 1 facing inward (signed −28.274), which the import cannot
+prove inverted; `bs-1_flip` is the small cap below z = −1 facing inward, which it repairs
+(5.236). `ho_TOR_T_F.step` (#610), from the #598 review's `gen.py`, is the upper half of the
+outer sheet of a spindle torus (R = 1, r = 2), seamed and closed by a disk, whose torus sense alone is flipped
+(signed −34.481, where as written it is 42.643). `cyl_apple_T.step` and `cyl_apple_F.step`
+(#610, from a small synthetic Python generator) are a cylinder (r = 3, height 10) capped
+by that half apple, seamed, volume 90π + 42.643…; in `_F` the cap's sense alone is flipped
+(read naively 173.495).

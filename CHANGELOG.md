@@ -4,9 +4,71 @@ All notable changes to quiddity-rust and haecceity. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Alpha 1's gates and their evidence are
 in [docs/alpha1.md](docs/alpha1.md).
 
-## 0.7.1-rc.3 (2026-12-08)
+## Unreleased
 
-The third release candidate for 0.7.1, for testing. Changes from 0.7.1-rc.2 follow. No public
+### Fixed
+
+- **`DEGENERATE_TOROIDAL_SURFACE` is read as its torus (#598).** It was left unresolved, so every solid with such a face refused mass, centroid and inertia. springrep 2.2 writes spindle tori this way. Only the outer sheet is measured: a face on the inner sheet, or any face whose surface has `select_outer` false, stays unresolved and its solid refuses. On brep-conformance 3.0.0, 71 solids that refused now match springrep within ε ≤ 1e-7, and 3 that springrep cannot read back match the suite's own volume and area.
+- **An inner-sheet face of a spindle `TOROIDAL_SURFACE` is refused (#613).** A face on the inner (lemon) sheet of a torus with minor > major was integrated as if on the outer sheet, giving a wrong volume, centroid and inertia (e.g. −77.5 instead of 2.0155). Such a face is now unresolved and its solid refuses, as for `DEGENERATE_TOROIDAL_SURFACE` since #598.
+- **A solid read from a file with a negative volume is refused (#610).** A face whose sense alone is flipped against its shell (a B-spline sphere cap, a seamed or two-circle torus face) left a solid inside out or with mixed senses that the import's repair could not prove, and its negative signed volume was answered (e.g. −28.27 for 28.27). `solid_mass`, `solid_inertia` and `volume_centroid` now refuse such a solid, as they did since #607 only for solids that declare voids. A part built in memory, or a read part whose senses were changed after import, keeps its signed volume. The side net also checks the sense of a seam-anchored face integrated from its geometry (a spindle-torus cap) against its shell, so flipping it is refused even where the volume stays positive (a cylinder with a half-apple cap read 173.50 for 325.39). This also applies in memory: a seam-anchored spindle part with all its senses flipped now gives its negative signed volume instead of being refused, and a copy of such a mis-flipped file is refused instead of answering. Still answered: a flipped two-circle torus or sphere band, or a flipped seamed sphere cap, in a solid whose volume stays positive (#619).
+
+## 0.7.2 (2026-12-10)
+
+0.7.2 fixes silent wrong mass properties. A measurement haecceity cannot make correctly is now refused (`None`), never answered. No public Rust or Python API is removed or changed incompatibly. haecceity gains `Part::net_refusal` and `Part::solid_volume_refused`. quiddity gains `FrameRefusal::VolumeRefused` (`"volume-refused"`).
+
+**Output changes.**
+- NIST `nist_ctc_04_asme1_ap242`: fillets 101, 103 and 104 move by 0.001 mm (`at` y 307.588 → 307.589), in both `quiddity` and `evidence`. This comes from B-spline edge sampling that now reaches the exact curve (#594).
+- NIST `nist_ftc_10_asme1_ap242-e2`: a fingerprint centroid z moves by 7e-15.
+- Corpus `inventory_refusal/13975` (kept for its broken boundary): face 3 is now unmeasured, so its frame scale changes (#591).
+- Otherwise, apart from #564's fingerprint axes below, `quiddity FILE` and `evidence` are unchanged on the 878 pinned corpus and fixture inputs.
+- **Step-level fingerprint axes (#564).** The fingerprint `axis` of step levels changes in `quiddity FILE` and
+  `quiddity fingerprints` on 370 of 843 inputs (138 of the 181 corpus files, 232 of the 662 in-repo
+  STEP fixtures), e.g. [1, 0, 0] → [0, 0, −1]: it is now the level's true direction. Evidence is
+  unchanged. `correspond` keeps every feature and face map, class and verdict on the 843 inputs
+  against themselves and the 27 revision pairs both ways; alignment fields and match costs move,
+  and on 30 parts compared with themselves `alternatives` gains face maps (every map main gave is
+  kept), with `alignment.symmetric` now true on 5 of them (e.g. retaining-ring-din471-m10,
+  radial_fin_housing) and flanged spools taken as 6-fold. Fingerprints stored by 0.7.1 or earlier read these levels' axes
+  differently, so `correspond` does not compare a step level's axis across fingerprint versions or
+  producers (a stored 0.5.5 fingerprint of an unchanged part stays unchanged); fingerprint the
+  stored part again to have its levels' axes compared.
+- On brep-conformance 3.0.0, `chamfered-threaded-rod` goes from 30340.6 to the correct 2208.39, and no solid gets worse. 2.0.1 is unchanged.
+
+### Fixed
+
+- **Wrong-side face integrals are refused (#591).**
+  - Each face's integral is checked against the side its STEP file gives. The file is read alone: loop directions from shell parity, anchored by seamed faces, and polarity from the open faces. A face integrated over the other side, or whose senses contradict its shell, is refused: its face mass, moments, solid mass, centroid and inertia are `None`.
+  - Before, such faces silently gave the complement. A 270° torus wedge gave 6.43 where it is 44.41, and a box with one face's sense flipped gave volume 4 where it is 6.
+  - A shell inverted consistently still answers. Computing the refused complement cases correctly is #606.
+- **A horn torus through its apex is routed like a sphere pole (#593).** Faces through the apex spanned the wrong angle.
+- **A pole-to-pole revolution cap is integrated from the pole its loop reaches (#592).** Caps whose loop ran the wrong way, or that ended at the other pole, came out as the complement or the wrong region.
+- **B-spline edges are sampled within tolerance (#594).** Sixteen uniform seeds with midpoint checks could miss whole windings: a 32-turn helix came out as 38 mm of a 657 mm edge, and the threaded rod's volume was 14 times too large. Each accepted chord is now proved within 2e-4 mm by the Bézier convex hull. 115 edges change over 9,135 files, all of them previously out of tolerance. Cost is at most +3.4% on the read path.
+- **A declared void never adds volume (#607).**
+  - A void shell written inward and also wrapped in `ORIENTED_CLOSED_SHELL .F.` was read as extra material: 1207.9 where the volume is 792.1. Once the outer shell is outward, such a void is reversed if ray parity proves it, and recorded as the input repair `solid N: wrongly oriented void shell reversed`.
+  - Otherwise the solid is refused: mass, inertia, centroid and frame origin. That includes voids with mixed face senses, and solids whose outer and void volumes don't add up.
+- A step level's fingerprint axis is its height direction in the file's axes. A level along the
+  frame's z publishes no `height_axis`, and its fingerprint had no axis; a level along the
+  frame's x or y kept the frame's letter, not taken through the frame's motion (flanged_spool's
+  horizontal level at z = 130 read [1, 0, 0]). An axis-less level paired by its position alone,
+  so pump-rotors-idler moved by `rot_zx_moved` was aligned by a turn 1.5° short of a half turn
+  about its gear axis that swapped two mirrored levels: all 17 cylindrical profiles came out
+  adapted, positions moved about 2 mm, and 102 faces were not carried to themselves. It is now
+  aligned by the motion itself (12 of 12 anchors), every profile and face carried to itself.
+  Default correspondence, which recognises in the part's inferred frame, reads it unchanged
+  under that motion and under `rot_x90`. Read in the caller's axes, its levels and risers still
+  differ once the gear axis is horizontal, as for any part turned so its Z is no longer vertical:
+  those families are read along world Z by specification (docs/correspondence.md, "Limits")
+  (#564).
+
+### Known
+
+- A void crossing its outer shell is answered rather than refused (#609).
+- Flipped B-spline caps in solids without voids can answer a negative volume (#610).
+
+## 0.7.1 (2026-12-09)
+
+The code of 0.7.1-rc.3, unchanged. Changes from 0.7.1-rc.2 follow; the rc.2 and rc.1 entries
+below cover the rest since 0.7.0. No public
 Rust or Python API is removed or changed incompatibly: haecceity gains
 `measure::between_axis_values` and three `MeasureRefusal` variants (the enum is
 `non_exhaustive`), and `between` now measures from a cylindrical reference it used to refuse.

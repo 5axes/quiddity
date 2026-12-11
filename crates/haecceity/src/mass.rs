@@ -59,6 +59,10 @@ fn bisect_cut(mut lo: f64, mut hi: f64, before_cut: impl Fn(f64) -> bool) -> f64
 
 const MAX_CACHED_CUTS: usize = 2048;
 
+/// Points per parameter direction of the grid [`Part::void_misplaced`] samples each void face
+/// with.
+const PLACEMENT_GRID: usize = 8;
+
 /// Cut searches within one legacy integral of a face. The surface, its parameter
 /// domain, and its edges are fixed across the coarse and refined passes. The edge
 /// index, ordered bracket and original UV seed then determine the entire search,
@@ -133,6 +137,129 @@ fn integrate<const N: usize>(
             let y = f(centre + half * x)?;
             for k in 0..N {
                 total[k] += weight * half * y[k];
+            }
+        }
+    }
+    Some(total)
+}
+
+/// The Legendre coefficients 14 and 15 of a function from its values at the [`gauss_nodes`]:
+/// each node's weight times (2k + 1)/2 · P_k at the node, k = 14, 15.
+fn gauss_tail() -> &'static [[f64; 2]] {
+    static TAIL: OnceLock<Vec<[f64; 2]>> = OnceLock::new();
+    TAIL.get_or_init(|| {
+        gauss_nodes()
+            .iter()
+            .map(|&(x, w)| {
+                let (mut p0, mut p1) = (1.0, x);
+                let mut p = [0.0; 16];
+                p[0] = p0;
+                p[1] = p1;
+                for (k, slot) in p.iter_mut().enumerate().skip(2) {
+                    let kf = k as f64;
+                    (p0, p1) = (p1, ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf);
+                    *slot = p1;
+                }
+                [w * 14.5 * p[14], w * 15.5 * p[15]]
+            })
+            .collect()
+    })
+}
+
+/// How large the area density's last two Legendre coefficients on a panel may be for one
+/// 16-point Gauss rule to resolve it, relative to its mean magnitude. They decay as ρ^-k for a
+/// density analytic in a Bernstein ellipse of parameter ρ, and the rule's error as ρ^-32: a
+/// tail of 1e-6 leaves an error near 1e-13 of the panel's integral.
+const GAUSS_TAIL: f64 = 1e-6;
+
+/// How often [`integrate_resolved`] may halve a panel.
+const MAX_TAIL_DEPTH: usize = 10;
+
+/// How often [`integrate_resolved`] halves an unresolved panel before it asks each halving to
+/// pay its way by [`TAIL_GAIN`]. A density whose singularity is near but off the span (#601's
+/// slabs, a twisted ribbon) can take a few halvings before its tail starts to fall.
+const FREE_TAIL_DEPTH: usize = 4;
+
+/// How much a halving past [`FREE_TAIL_DEPTH`] must shrink a panel's relative Legendre tail
+/// for [`integrate_resolved`] to keep halving it. An analytic density's tail falls by orders
+/// of magnitude once halving moves its singularity relatively farther off; one that does not
+/// fall (round-off in a density near zero beside a degenerate point, where |S_u × S_v| is the
+/// small difference of large products, or a singularity at the panel's end) would be halved
+/// to the deepest level for nothing (cadgenbench cgb207: +89% integration cost).
+const TAIL_GAIN: f64 = 2.0;
+
+/// [`integrate`] over a spline's knot spans, halving a panel (up to [`MAX_TAIL_DEPTH`] times)
+/// while component `index`, the area density, is not resolved by its rule: its Legendre tail
+/// ([`gauss_tail`]) exceeds [`GAUSS_TAIL`] of its mean magnitude, and past
+/// [`FREE_TAIL_DEPTH`] the last halving shrank that by [`TAIL_GAIN`]. The flux and moment
+/// densities of a polynomial patch are polynomials the rule integrates exactly, the area
+/// density |S_u × S_v| is not: where its nearest complex singularity is close to the span (a
+/// steep patch, a parabolic cylinder), one rule per span leaves 1e-6 of the area (#601). An
+/// integral no panel of which is halved is summed exactly as by [`integrate`], same nodes and
+/// order; a halved panel's rule is taken back out of the sum and its halves' added.
+fn integrate_resolved<const N: usize>(
+    cuts: &[f64],
+    f: impl Fn(f64) -> Option<[f64; N]>,
+    index: usize,
+) -> Option<[f64; N]> {
+    let index = index.min(N - 1);
+    // One rule over (a, b), each node's term added to `into` as [`integrate`] adds it: the
+    // panel's sum and its tail relative to its mean |density|.
+    let rule = |a: f64, b: f64, into: &mut [f64; N]| -> Option<([f64; N], f64)> {
+        let (half, centre) = (0.5 * (b - a), 0.5 * (b + a));
+        let mut sum = [0.0; N];
+        let (mut tail, mut size) = ([0.0; 2], 0.0);
+        for (&(x, weight), t) in gauss_nodes().iter().zip(gauss_tail()) {
+            let y = f(centre + half * x)?;
+            for k in 0..N {
+                into[k] += weight * half * y[k];
+                sum[k] += weight * half * y[k];
+            }
+            tail[0] += t[0] * y[index];
+            tail[1] += t[1] * y[index];
+            size += weight * y[index].abs();
+        }
+        // `size` is twice the mean magnitude; the coefficients are on the same scale.
+        Some((sum, (tail[0].abs() + tail[1].abs()) / (0.5 * size)))
+    };
+    // Whether a panel at `depth` with relative tail `ratio`, its parent's `parent`, is halved.
+    let halve = |(a, b): (f64, f64), ratio: f64, depth: usize, parent: f64| {
+        let m = 0.5 * (a + b);
+        ratio > GAUSS_TAIL
+            && (depth < FREE_TAIL_DEPTH || ratio * TAIL_GAIN <= parent)
+            && m != a
+            && m != b
+    };
+    // (a, b) by its halves, each halved in turn while it asks for it.
+    fn halves<const N: usize>(
+        rule: &impl Fn(f64, f64, &mut [f64; N]) -> Option<([f64; N], f64)>,
+        halve: &impl Fn((f64, f64), f64, usize, f64) -> bool,
+        (a, b): (f64, f64),
+        depth: usize,
+        parent: f64,
+    ) -> Option<[f64; N]> {
+        let m = 0.5 * (a + b);
+        let mut out = [0.0; N];
+        for (a, b) in [(a, m), (m, b)] {
+            let (sum, ratio) = rule(a, b, &mut [0.0; N])?;
+            let part = if depth < MAX_TAIL_DEPTH && halve((a, b), ratio, depth, parent) {
+                halves(rule, halve, (a, b), depth + 1, ratio)?
+            } else {
+                sum
+            };
+            for k in 0..N {
+                out[k] += part[k];
+            }
+        }
+        Some(out)
+    }
+    let mut total = [0.0; N];
+    for w in cuts.windows(2) {
+        let (sum, ratio) = rule(w[0], w[1], &mut total)?;
+        if halve((w[0], w[1]), ratio, 0, f64::INFINITY) {
+            let refined = halves(&rule, &halve, (w[0], w[1]), 1, ratio)?;
+            for k in 0..N {
+                total[k] += refined[k] - sum[k];
             }
         }
     }
@@ -1271,7 +1398,8 @@ impl Part {
     ///   means nothing;
     /// - the outer shell's and the voids' signed volumes do not add up to the solid's, within
     ///   1e-6·A^{3/2} of the solid's whole area;
-    /// - or its signed volume is negative after the import's repairs.
+    /// - its signed volume is negative after the import's repairs;
+    /// - or a point of a void lies outside its outer shell (#609, `Part::void_misplaced`).
     ///
     /// Any solid is refused when a face measured re-centred on one of its vertices (far from
     /// the origin, #616) leaves its coordinates' round-off times the solid's area above 1e-9
@@ -1320,7 +1448,132 @@ impl Part {
                 _ => return true,
             }
         }
-        !(volume >= 0.0 && (volume - sum).abs() <= tolerance(area))
+        !(volume >= 0.0 && (volume - sum).abs() <= tolerance(area)) || self.void_misplaced(solid)
+    }
+
+    /// Whether a declared void of solid *solid* is not inside its outer shell (ISO 10303-42
+    /// `wrongly_placed_void` or `intersecting_shells_in_solid`, #609): ray parity against the
+    /// outer shell's faces finds a point of a void face outside it. The points are the void's
+    /// vertices, edge samples and a [`PLACEMENT_GRID`]² grid over each face's parameter domain
+    /// (points on the face only), so a crossing narrower than that sampling is not seen. Only a
+    /// clean `Out` counts: a point on the outer shell, within the classifier's on-tolerance, or
+    /// one the rays cannot settle decides nothing, so a void touching its solid's wall, or
+    /// within 1e-6 of it, keeps its volume.
+    fn void_misplaced(&self, solid: usize) -> bool {
+        use crate::classify::{Classifier, State};
+        let around = std::cell::OnceCell::new();
+        self.declared_void_faces(solid)
+            .into_iter()
+            .flatten()
+            .any(|&face| {
+                *self.cache[face].outside_outer.get_or_init(|| {
+                    let (around, directions) = around.get_or_init(|| {
+                        let outer = self.declared_outer_faces(solid);
+                        // The axes and each outer plane's normal: a void face's extremes along
+                        // them are where it would first pass a wall.
+                        let mut directions: Vec<V3> =
+                            vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                        for &o in outer {
+                            if let Surface::Plane { frame } = &self.faces[o].surface
+                                && !directions
+                                    .iter()
+                                    .any(|&d| geom::norm(geom::cross(d, frame.z)) <= 1e-9)
+                            {
+                                directions.push(frame.z);
+                            }
+                        }
+                        (Classifier::for_faces(self, outer.to_vec()), directions)
+                    });
+                    // And each curved outer face's outward direction towards this face: from
+                    // a cylinder's or cone's axis, a sphere's centre, a torus's core circle.
+                    let centre = self.face_bounds(face).centre();
+                    let mut directions = directions.clone();
+                    for &o in self.declared_outer_faces(solid) {
+                        let d = match &self.faces[o].surface {
+                            Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
+                                let d = geom::sub(centre, frame.origin);
+                                geom::sub(d, geom::scale(frame.z, geom::dot(d, frame.z)))
+                            }
+                            Surface::Sphere { frame, .. } => geom::sub(centre, frame.origin),
+                            Surface::Torus { frame, major, .. } => {
+                                let d = geom::sub(centre, frame.origin);
+                                let radial =
+                                    geom::sub(d, geom::scale(frame.z, geom::dot(d, frame.z)));
+                                let Some(radial) = geom::unit(radial) else {
+                                    continue;
+                                };
+                                geom::sub(d, geom::scale(radial, *major))
+                            }
+                            _ => continue,
+                        };
+                        if let Some(d) = geom::unit(d)
+                            && !directions
+                                .iter()
+                                .any(|&e| geom::norm(geom::cross(d, e)) <= 1e-9)
+                        {
+                            directions.push(d);
+                        }
+                    }
+                    let directions = directions.as_slice();
+                    // The boxes the classifier prunes by (none known: no room).
+                    let boxes = self.ray_face_boxes.get();
+                    let clearance = |p: V3| {
+                        self.declared_outer_faces(solid)
+                            .iter()
+                            .map(|&o| {
+                                boxes.map_or(0.0, |b| clearance(&self.faces[o].surface, &b[o], p))
+                            })
+                            .fold(f64::INFINITY, f64::min)
+                    };
+                    let f = &self.faces[face];
+                    let mut edges = self.face_edges(face);
+                    edges.sort_unstable();
+                    edges.dedup();
+                    let grid = self.domain(face).map(|domain| {
+                        let ((u0, u1), (v0, v1)) = (domain.u_range(), domain.v_range());
+                        let at = |i: usize| (i as f64 + 0.5) / PLACEMENT_GRID as f64;
+                        (0..PLACEMENT_GRID * PLACEMENT_GRID).filter_map(move |k| {
+                            let (u, v) = (
+                                u0 + at(k / PLACEMENT_GRID) * (u1 - u0),
+                                v0 + at(k % PLACEMENT_GRID) * (v1 - v0),
+                            );
+                            domain.contains(u, v).then(|| f.surface.value(u, v))
+                        })
+                    });
+                    let points = f
+                        .loops
+                        .iter()
+                        .filter_map(|lp| lp.vertex)
+                        .chain(
+                            edges
+                                .iter()
+                                .flat_map(|&e| self.edges[e].samples.iter().copied()),
+                        )
+                        .chain(grid.into_iter().flatten())
+                        .chain(self.face_extreme_points(face, directions));
+                    // A point nearer a point inside than any outer face's surface (or box) is
+                    // inside, as is one joined to it by a segment that cleanly crosses no outer
+                    // face; only the others are classified.
+                    let mut inside: Option<(V3, f64)> = None;
+                    for p in points {
+                        if let Some((q, room)) = inside {
+                            if geom::dist(q, p) < room {
+                                continue;
+                            }
+                            if around.joined(q, p) {
+                                inside = Some((p, clearance(p)));
+                                continue;
+                            }
+                        }
+                        match around.classify(p) {
+                            State::Out => return true,
+                            State::In => inside = Some((p, clearance(p))),
+                            _ => {}
+                        }
+                    }
+                    false
+                })
+            })
     }
 
     /// Signed volume and area of closed, oriented shells. An outer shell has positive
@@ -2017,6 +2270,14 @@ impl Part {
             reference
         };
         let inner_budget = std::cell::Cell::<Option<f64>>::new(None);
+        // The area density, whose Legendre tail decides whether a spline's inner panel is
+        // resolved ([`integrate_resolved`]): the observed mass's first component where mass is
+        // observed (a projected moment's density leads with its projected area), else the
+        // rule's.
+        let area_index = match (rule.observe_mass, rule.components) {
+            (Some(indices), _) | (None, Components::Mass(indices)) => indices[0],
+            (None, Components::Prefix(_)) => 0,
+        };
         // A node moving along its inner integral's own parameter line (an edge that is a side
         // of the surface: dv = 0 to round-off for the stock form) weighs nothing; where that
         // integral crosses many knot spans, its terms are not evaluated.
@@ -2093,6 +2354,8 @@ impl Part {
                     return Some([0.; N]);
                 }
                 preferred::integrate_inner(&cuts, budget / weight.abs(), primitive, rule)?.0
+            } else if matches!(surface, Surface::Freeform { .. }) {
+                integrate_resolved(&cuts, primitive, area_index)?
             } else {
                 integrate(&cuts, primitive)?
             };
@@ -3711,6 +3974,45 @@ impl Part {
     }
 }
 
+/// A lower bound on the distance from *p* to a face on *surface* within *bounds*: the distance
+/// to the whole analytic surface, or else to the box (`Part::void_misplaced`, #609).
+fn clearance(surface: &Surface, bounds: &geom::Bounds, p: V3) -> f64 {
+    use geom::{dot, norm, sub};
+    let local = |frame: &geom::Frame| {
+        let d = sub(p, frame.origin);
+        let z = dot(d, frame.z);
+        (norm(sub(d, geom::scale(frame.z, z))), z, norm(d))
+    };
+    let to_box = || {
+        let d = [0, 1, 2].map(|k| (bounds.min[k] - p[k]).max(p[k] - bounds.max[k]).max(0.0));
+        norm(d)
+    };
+    match surface {
+        Surface::Plane { frame } => dot(sub(p, frame.origin), frame.z).abs(),
+        Surface::Cylinder { frame, radius } => (local(frame).0 - radius).abs(),
+        Surface::Sphere { frame, radius } => (local(frame).2 - radius).abs(),
+        Surface::Cone {
+            frame,
+            radius,
+            semi_angle,
+        } => {
+            let (rho, z, _) = local(frame);
+            let (s, c) = semi_angle.sin_cos();
+            // The two lines of the double cone in the half-plane through p.
+            ((rho * c - z * s - radius * c).abs()).min((rho * c + z * s + radius * c).abs())
+        }
+        Surface::Torus {
+            frame,
+            major,
+            minor,
+        } => {
+            let (rho, z, _) = local(frame);
+            ((rho - major).hypot(z) - minor).abs()
+        }
+        _ => to_box(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4987,6 +5289,56 @@ mod tests {
         assert!(!part.cache[0].trial_refused((5, false, false)));
         let exact = steep_exact(degree, height);
         assert!((stock - exact).abs() < 1e-9 * exact, "{stock} vs {exact}");
+    }
+
+    /// A parabolic cylinder z = 1.5x², x in [−1, 1] and y in [0, 1], one Bézier span each way:
+    /// a half of brep-conformance's sewn lens (#601). Its area density √(1 + 9x²) has
+    /// singularities at x = ±i/3, near enough to the span that one 16-point rule along it left
+    /// 2.8e-7 of the area; the stock form's inner panel is halved until the density's Legendre
+    /// tail is resolved. The area is √10 + asinh(3)/3.
+    #[test]
+    fn a_parabolic_cylinder_face_has_its_exact_area() {
+        let mut e = Entities::new();
+        let at = |i: usize, j: usize| [i as f64 - 1.0, j as f64, [1.5, -1.5, 1.5][i]];
+        let rows: Vec<String> = (0..3)
+            .map(|i| format!("(#{},#{})", e.point(at(i, 0)), e.point(at(i, 1))))
+            .collect();
+        let surface = e.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            rows.join(",")
+        ));
+        let parabola = |e: &mut Entities, j: usize| {
+            let points: Vec<String> = (0..3).map(|i| format!("#{}", e.point(at(i, j)))).collect();
+            e.add(format!(
+                "B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)",
+                points.join(",")
+            ))
+        };
+        let (c_low, c_high) = (parabola(&mut e, 0), parabola(&mut e, 1));
+        let left = [e.point(at(0, 0)), e.point(at(0, 1))];
+        let right = [e.point(at(2, 0)), e.point(at(2, 1))];
+        let (c_left, c_right) = (e.polyline(&left), e.polyline(&right));
+        let v = [
+            e.vertex(at(0, 0)),
+            e.vertex(at(2, 0)),
+            e.vertex(at(2, 1)),
+            e.vertex(at(0, 1)),
+        ];
+        let sides = [
+            e.edge(v[0], v[1], c_low, true),
+            e.edge(v[1], v[2], c_right, true),
+            e.edge(v[3], v[2], c_high, false),
+            e.edge(v[0], v[3], c_left, false),
+        ];
+        let sides = sides.map(|s| format!("#{s}")).join(",");
+        let lp = e.add(format!("EDGE_LOOP('',({sides}))"));
+        let bound = e.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let face = e.add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"));
+        let part = crate::step::read_step(e.finish(face).as_bytes()).unwrap();
+        assert!(!part.cheaper_inner_form(0));
+        let exact = 10f64.sqrt() + 3f64.asinh() / 3.0;
+        let area = part.face_mass(0).unwrap()[0];
+        assert!((area - exact).abs() < 1e-13 * exact, "{area} vs {exact}");
     }
 
     /// The strip's area is right where the cheaper form's inner rule would be 0.263% high on

@@ -355,6 +355,17 @@
     "tests/fixtures/broken/unresolved_closed_curve.step": "ccf1b415933167144069bc8ccfee518fce9c4d1facb7edecb40765c3aebd8f33",
     "tests/fixtures/broken/unresolved_open_curve.step": "5245a42151e7787f023c225edf60e820517b7ea8d0e4765e7a0be6ccbf0f17ff",
     "tests/fixtures/broken/unresolved_surface.step": "90f4a3f65dd534e59f00724f4d76d0abb0453c6e42fa752e4bc9053fc9fbc50e",
+    "tests/fixtures/bspline_crease_coincident.README.md": "ced7fc14db298066ba48dd5756563502f7090fcd9111f745211a020633b3f4e5",
+    "tests/fixtures/bspline_crease_coincident.step.gz": "dca12ae76b5735f1986bc40e67e61b6fe9efbd5c90192627529a6bd9d04571ea",
+    "tests/fixtures/bspline_crease_near.README.md": "085cb79666659becc5b986464c7c89e1ad28b8a5702d637d5654fa98ed7fbb34",
+    "tests/fixtures/bspline_crease_near.step.gz": "de6211ab8787f356d0d6a90daa88769c9c642d10a250b71119f7af02a85ab7b2",
+    "tests/fixtures/bspline_fold_rational.step.gz": "a94f9c3d53dc2cebdd0d86f7d7cb2ee1dba1f4d928abb80cde37e7fa0146fbe2",
+    "tests/fixtures/bspline_kink_v.README.md": "5fd616ba9becaacade223dc8b0fa6920709c37c0ed7fc4269a4db4c60b600e54",
+    "tests/fixtures/bspline_kink_v.step.gz": "52bb06a2e96bdb2a578950aed17be2f52f5ca6ebf000dabab157e7a2b3d58b4c",
+    "tests/fixtures/bspline_kink_v_flat.step.gz": "986b4b36d5e22183292b3d5db196fb199f3e1f467c3394aaa73fa8d8008c6823",
+    "tests/fixtures/bspline_pit.README.md": "8ba2c94ad1b92709dbb63b6ba9e058a85dd42d39edb1a5d9ba754bf971407d62",
+    "tests/fixtures/bspline_pit.step.gz": "6f51672f044b673f68c88e63f370ad482e026ea566dd8e1433e506dd1a099335",
+    "tests/fixtures/bspline_pit_void_cross.step.gz": "49a6f3de0414d35a528edfb30a7341f14af4e38574db6428703538654d9879c5",
     "tests/fixtures/cast_bearing_unit.step.gz": "98c957d80789316ff7ce4fc5689469381b6a571b9d11c304385a4bfdac03aa61",
     "tests/fixtures/collared_floor_variants.step.gz": "3aa2373e98c757bbc214aa57fc185b8699cc5f9c66c4eaf6605947d89ebf4dae",
     "tests/fixtures/corpus.json": "77dd3c4c2d8bc862178950909b4c205bde25592faf8eff9027501d9c1b897d07",
@@ -913,6 +924,8 @@
     "tests/fixtures/ties/square_pocket.step": "6b7f58bfb988eb08665d5dfd61f18301cf3564c15f1683a06d05724ea631a885",
     "tests/fixtures/ties/symmetric_cylinder.step": "e9bd7db7c6edc4fae20254b70734406fa51914f91cda444ecf594bc9c43fef9d",
     "tests/fixtures/ties/symmetric_double_mouth.step": "304e65c1b95eb907422fbdd5a4410201b9811015abfd43111c664c6f6ed6611b",
+    "tests/fixtures/tilted_side_chamfer.README.md": "6490774e6a1430b711a36fcbc89320cefa09a6925783bcabcd6e8268af8d334f",
+    "tests/fixtures/tilted_side_chamfer.step.gz": "bd08db65b0c1b189e5b78974f3db129efebfdf549d7d9ed5b43c655653c2fa85",
     "tests/fixtures/top_round_boss.README.md": "775e615563c76a3b9e7eef9323c8f3fddcadd34dbd8b0d9592f3299b56571863",
     "tests/fixtures/top_round_boss13.step.gz": "dea6d562d0d4b4d6fc5e28389b74f59eb673e18b4dadfaf0250fa157492a4d7f",
     "tests/fixtures/top_round_boss4.step.gz": "9470aab806cf46e958009e4bd65e2eb64bf8132ebfe8f932efd141172a6d26d9",
@@ -952,8 +965,8 @@
   "schema": 1,
   "snapshots": {
     "corpus_summary.json.gz": "c74545ac76189958c8f2ac4d436be0d967032d59edfff7dfb4d360819cfa96bd",
-    "planner_parity.json.gz": "511e2dd51c976fae5e0b198ac5f07ee02d8e0c326e8f7e2c922f57ddf0b26af2",
+    "planner_parity.json.gz": "8584cb38160ebf4cdcf621d8d96efb734c3d89297a4c87e0437649b681bbf11e",
     "pmi.json.gz": "ca2db5a080cf3dede9162cd0d948578b28e5fa1757f739aa853536727a10132b"
   },
-  "source_commit": "bacfac4c905ba9ce26fce73ec17d26b994b1ffba"
+  "source_commit": "67b66448d2db163c800d098fdc8c629c0e640cf5"
 }

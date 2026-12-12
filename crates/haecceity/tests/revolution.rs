@@ -815,3 +815,117 @@ ENDSEC;\nEND-ISO-10303-21;\n",
         );
     }
 }
+
+/// Issue #599: two brep-conformance 3.0.1 revolved solids (README) that refused mass.
+/// `paraboloid_tip.step` is a paraboloid ρ² = 8z cut by a plane 1e-4 below its apex: its rim,
+/// 0.03 mm from the apex, inverted to the apex itself (Newton stops on a collapsed side), so the
+/// cap's side could not be read. `half_lemon.step` is a lemon (a circle of radius 5 whose centre
+/// lies 3 from the axis, revolved) halved through its axis: its loop's two meridians jump half a
+/// turn at each pole, read as a loop winding round the axis through both poles, which is
+/// refused. Both must have their exact volume and area. A noisy 181° horn revolve must not be
+/// read as the whole horn torus more, nor two stacked lemons as their complement (#660), nor a
+/// bow apple as a value 6e-6 off (#659).
+#[test]
+fn a_paraboloid_tip_and_a_half_lemon_have_their_exact_mass() {
+    let at = |name: &str| {
+        haecceity::read_step_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name),
+        )
+        .unwrap()
+    };
+    // The written plane lies 9.9999999999943962e-5 below the apex (40-digit arithmetic on the
+    // file's numbers), so the tip is the paraboloid's cap of height h and rim radius² 8h.
+    let (h, k) = (9.999_999_999_994_397e-5_f64, 8.0_f64);
+    let r2 = k * h;
+    let curved = PI * r2.sqrt() / (6.0 * h * h) * ((r2 + 4.0 * h * h).powf(1.5) - r2 * r2.sqrt());
+    let part = at("paraboloid_tip.step");
+    let (volume, area) = part.solid_mass(0).expect("the paraboloid tip has a mass");
+    close("paraboloid tip: volume", volume, PI * r2 * h / 2.0);
+    close("paraboloid tip: area", area, curved + PI * r2);
+    // The half lemon: the arc of radius ρ = 5 from pole to pole, its centre a = 3 from the axis,
+    // the poles h = 4 either side of it; θ = asin(h/ρ).
+    let (rho, a, h) = (5.0_f64, 3.0_f64, 4.0_f64);
+    let theta = (h / rho).asin();
+    let whole = PI
+        * ((rho * rho + a * a) * 2.0 * h
+            - 2.0 * h.powi(3) / 3.0
+            - 2.0 * a * (h * a + rho * rho * theta));
+    let skin = 2.0 * PI * rho * (2.0 * h - 2.0 * a * theta);
+    let lens = 2.0 * (rho * rho * theta - h * a);
+    let part = at("half_lemon.step");
+    let (volume, area) = part.solid_mass(0).expect("the half lemon has a mass");
+    close("half lemon: volume", volume, whole / 2.0);
+    close("half lemon: area", area, skin / 2.0 + lens);
+    // `horn_181_noisy.step` (README): a disc of radius 1.5 tangent to the axis, revolved 181°,
+    // its edges and vertices off by up to 1e-9. Leaving out every step at a pole read it as
+    // the whole horn torus more (100.1148): it must have its own mass, or none.
+    let rho = 1.5_f64;
+    let turn = 181f64.to_radians();
+    if let Some((volume, area)) = at("horn_181_noisy.step").solid_mass(0) {
+        close("horn 181°: volume", volume, turn * rho * PI * rho * rho);
+        close(
+            "horn 181°: area",
+            area,
+            turn * 2.0 * PI * rho * rho + 2.0 * PI * rho * rho,
+        );
+    }
+    // `horn_1_noisy.step` (README): the same disc revolved 1°, its points off by up to 1e-12.
+    // Its nodes beside the pole lay 1e-13 off the axis, and following their angles read two
+    // whole horn tori more (133.42, #651).
+    let turn = 1f64.to_radians();
+    let (volume, area) = at("horn_1_noisy.step")
+        .solid_mass(0)
+        .expect("the 1° horn has a mass");
+    close("horn 1°: volume", volume, turn * rho * PI * rho * rho);
+    close(
+        "horn 1°: area",
+        area,
+        turn * 2.0 * PI * rho * rho + 2.0 * PI * rho * rho,
+    );
+    // `tangent_to_axis_270.step` (README): a profile touching the axis at an interior knot,
+    // revolved 270°. Its step along that point was taken the short way, the 90° complement
+    // (#599). Volume and area from an independent 40-digit integration of the file's profile.
+    let (volume, area) = at("tangent_to_axis_270.step")
+        .solid_mass(0)
+        .expect("the 270° revolve touching its axis has a mass");
+    close(
+        "tangent to axis 270°: volume",
+        volume,
+        2_131.834_550_635_302,
+    );
+    close("tangent to axis 270°: area", area, 1_024.767_389_840_935_2);
+    // `lemon_stack_225_noisy.step` (README): two of the lemons above stacked on the axis, one
+    // profile touching it at an angle at its interior knot, revolved 225°, off by up to 1e-9.
+    // The side planes' edges both have their middles at that touch, where each plane's domain
+    // is pinched, so the loop was not corroborated and its pole steps were taken the short way:
+    // the 45° complement (#660).
+    let (rho, a, h) = (5.0_f64, 3.0_f64, 4.0_f64);
+    let theta = (h / rho).asin();
+    let whole = PI
+        * ((rho * rho + a * a) * 2.0 * h
+            - 2.0 * h.powi(3) / 3.0
+            - 2.0 * a * (h * a + rho * rho * theta));
+    let skin = 2.0 * PI * rho * (2.0 * h - 2.0 * a * theta);
+    let lens = 2.0 * (rho * rho * theta - h * a);
+    let turn = 225f64.to_radians() / (2.0 * PI);
+    let (volume, area) = at("lemon_stack_225_noisy.step")
+        .solid_mass(0)
+        .expect("the stacked lemons have a mass");
+    close("stacked lemons 225°: volume", volume, 2.0 * turn * whole);
+    close(
+        "stacked lemons 225°: area",
+        area,
+        2.0 * turn * skin + 2.0 * lens,
+    );
+    // `bow_apple_noisy.step` (README): one apple face over two 90° sectors, its loop reaching
+    // each pole twice, off by up to 1e-10. Its edge leaving a pole was inverted from the
+    // previous edge's angle there, a quarter turn and more away, and its first node fell on a
+    // wrong point (6e-6 of the volume, #659): it must have its own mass, or none. (40-digit
+    // closed forms, README.)
+    if let Some((volume, area)) = at("bow_apple_noisy.step").solid_mass(0) {
+        close("bow apple: volume", volume, 768.870_163_820_388_1);
+        close("bow apple: area", area, 603.786_066_397_606_3);
+    }
+}

@@ -52,11 +52,6 @@ const ANGULAR: f64 = 0.3;
 /// out none.
 const KNOWN_FOLDED: &[(&str, f64, &str)] = &[
     (
-        "cadgenbench/threaded_connector_109.step",
-        0.15,
-        "thread run-out ribbons a few microns wide, narrower than their boundary chords' sag",
-    ),
-    (
         "cadgenbench_inputs/cgb202.step.gz",
         0.025,
         "B-splines with a collapsed side: edges along it stand off the surface by more than the \
@@ -112,6 +107,12 @@ const KNOWN_LEAKY: &[(&str, usize, usize, &str)] = &[(
 )];
 
 const KNOWN_REFUSALS: &[(&str, &[usize])] = &[
+    // Thread run-out slivers at most 0.02 µm wide beside edge samples 0.16 mm apart, whose
+    // chords sag 0.06 µm across them: folded over their chords even unthinned (#639).
+    (
+        "cadgenbench/threaded_connector_109.step",
+        &[3, 16, 138, 140],
+    ),
     ("cadgenbench_inputs/cgb202.step.gz", &[399]),
     ("inventory_refusal/14052.step.gz", &[1]),
 ];
@@ -171,6 +172,24 @@ fn unpaired_edges(faces: &[usize], meshes: &[Result<FaceMesh, MeshRefusal>]) -> 
         .count()
 }
 
+/// Two boxes sewn along one edge: every face meshes, converged, leaving nothing out, yet the
+/// shared edge's mesh edges are each used by four triangles, so the mesh is not closed and only
+/// [`haecceity::mesh::open_edges`] says so: one side on each of the four faces along it (#655).
+#[test]
+fn open_edges_count_sides_not_shared_by_two_triangles() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/edge_sewn_boxes.step");
+    let part = read_step_file(&path).unwrap();
+    let meshes = part.mesh(deflection(&part), ANGULAR);
+    assert_eq!(meshes.len(), 12);
+    for (face, mesh) in meshes.iter().enumerate() {
+        let mesh = mesh.as_ref().unwrap();
+        assert!(mesh.converged && mesh.folded_dropped.0 == 0, "face {face}");
+    }
+    let open = haecceity::mesh::open_edges(&meshes);
+    assert_eq!(open, [1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0]);
+}
+
 /// A twisted B-spline ribbon (one face in an open shell; see the fixtures' README) that
 /// refinement cannot bring within the deflections. Its mesh folds where refinement stopped, not
 /// on its boundary chords, so it asks for no chord splits and is meshed once: rc.4 to rc.7 asked
@@ -199,6 +218,26 @@ fn an_unconverged_ribbon_is_meshed_once() {
         tie_work <= 200_000,
         "tie-breaking work {tie_work} on the unconverged face"
     );
+}
+
+/// The same ribbon at a tenth of that deflection: the vertex cap stops its refinement while
+/// the surface still lies more than ten deflections from the mesh, so the face is refused
+/// rather than meshed with folds over much of it, and it is not meshed again with its edges'
+/// spatial samples, which would not change that (#638).
+#[test]
+fn a_face_far_off_at_the_vertex_cap_is_refused() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/twisted-ribbon-unconverged.step.gz");
+    let part = read_step_file(&path).unwrap();
+    let before = haecceity::mesh::face_meshings();
+    let meshes = part.mesh(0.004612, ANGULAR);
+    let meshings = haecceity::mesh::face_meshings() - before;
+    let refusal = meshes[0].as_ref().unwrap_err();
+    assert_eq!(
+        refusal.reason,
+        "its refinement stalls far off the surface at this deflection"
+    );
+    assert_eq!(meshings, 1, "the refused face was meshed {meshings} times");
 }
 
 #[test]
@@ -239,6 +278,153 @@ fn a_cap_with_a_seam_to_its_pole_meshes_its_own_area() {
         (mesh.area() / exact - 1.0).abs() < 0.01,
         "mesh {}",
         mesh.area()
+    );
+}
+
+/// A ball whose one face is bounded by its seam alone, used once each way from pole to pole
+/// (#623): the seam's two uses lie on one meridian, and each pole's line runs the whole turn
+/// between them. `whole_sphere` was refused (its loop spanned no area) and `seam_ball` (README:
+/// brep-conformance 3.0.1) met at 2π less a rounding error and meshed a sliver, area 2.98
+/// against 242.6. Each meshes watertight, folding nothing, its area and volume within 1% of
+/// 4πr² and 4/3·πr³.
+#[test]
+fn a_seam_only_ball_meshes_watertight_with_its_area_and_volume() {
+    let crate_fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (path, r) in [
+        (
+            common::fixtures().join("brep-conformance/whole_sphere.step.gz"),
+            1.4716928082270857,
+        ),
+        (crate_fixtures.join("seam_ball.step"), 4.394143392056794),
+    ] {
+        let part = read_step_file(&path).unwrap();
+        let meshes = part.mesh(deflection(&part), ANGULAR);
+        let mesh = meshes[0].as_ref().unwrap();
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(mesh.folded_dropped.0, 0, "{path:?}");
+        assert_eq!(unpaired_edges(&[0], &meshes), 0, "{path:?}");
+        let volume: f64 = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|k| mesh.points[k]);
+                geom::dot(a, geom::cross(b, c)) / 6.0
+            })
+            .sum();
+        let pi = std::f64::consts::PI;
+        let (area, exact_volume) = (4.0 * pi * r * r, 4.0 / 3.0 * pi * r * r * r);
+        // Chord deflection leaves the ball −0.18% in area and −0.39% in volume, as for the same
+        // sphere split into two lunes on main (−0.14%, −0.33%).
+        assert!(
+            (mesh.area() / area - 1.0).abs() < 0.003,
+            "{path:?} area {}",
+            mesh.area()
+        );
+        assert!(
+            (volume / exact_volume - 1.0).abs() < 0.005,
+            "{path:?} volume {volume}"
+        );
+    }
+}
+
+/// A post's foot on a seam-only ball passing within a degree of its pole (#637,
+/// `post_feet_ball_pole`, README): the foot's loop is routed through the pole, so it ran along
+/// the pole line the ball's own loop runs along, and the ball face was refused. The hole now
+/// opens into the outer polygon there and a fan from the pole closes it onto the loop's chords;
+/// a generated foot beside the south pole (`post_foot_ball_south_pole`) meshes clean too. Where
+/// no fan closes it (`post_foot_ball_pole_r60`: the foot's near corners are within a degree of
+/// the pole, so the routed stretch cuts across the hole) the ball face is refused, never meshed
+/// open with nothing folded.
+#[test]
+fn a_post_foot_along_a_balls_pole_line_meshes_watertight() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for name in ["post_feet_ball_pole.step", "post_foot_ball_south_pole.step"] {
+        assert_whole_part_meshes_clean(&fixtures.join(name));
+    }
+    let part = read_step_file(&fixtures.join("post_foot_ball_pole_r60.step")).unwrap();
+    let refusal = part.triangulate(0, deflection(&part), ANGULAR).unwrap_err();
+    assert!(
+        refusal.reason.contains("pole line cannot be closed"),
+        "{}",
+        refusal.reason
+    );
+}
+
+/// Meshes the part at `path` and checks that every face meshes, folds nothing, is watertight,
+/// and has its mesh area within 1% of its exact area (the corpus check's bound).
+fn assert_whole_part_meshes_clean(path: &std::path::Path) {
+    let part = read_step_file(path).unwrap();
+    let meshes = part.mesh(deflection(&part), ANGULAR);
+    let faces: Vec<usize> = (0..meshes.len()).collect();
+    for (f, mesh) in meshes.iter().enumerate() {
+        let mesh = mesh
+            .as_ref()
+            .unwrap_or_else(|e| panic!("{path:?} f{f}: {}", e.reason));
+        assert_eq!(mesh.folded_dropped.0, 0, "{path:?} f{f}");
+        let exact = part.face_moments(f).unwrap().area;
+        assert!(
+            (mesh.area() / exact - 1.0).abs() < 0.01,
+            "{path:?} f{f}: mesh {} exact {exact}",
+            mesh.area()
+        );
+    }
+    assert_eq!(unpaired_edges(&faces, &meshes), 0, "{path:?}");
+}
+
+/// A closed B-spline sphere face bounded by its seam alone, used once each way from pole to
+/// pole (#632, the freeform twin of #623): its seam's two uses were met at one u, so the face
+/// was refused as crossing itself (brep-conformance's `stretched_sphere`, a sheared ball). Each
+/// visit to a collapsed side now runs the whole turn between them, and the normal on that side
+/// is its limit from inside, not the cross product of a vanishing partial.
+#[test]
+fn a_seam_only_spline_sphere_meshes_watertight() {
+    assert_whole_part_meshes_clean(
+        &common::fixtures().join("brep-conformance/stretched_sphere.step.gz"),
+    );
+}
+
+/// A single-loop B-spline cap whose loop runs once round u (#633): `bs-1_flip`'s cap below its
+/// rim, and `spline_cap_cross`'s face 6. The mesher refused each ("1 loop(s) run round u");
+/// the loop is now closed along the collapsed side on the face's side, as a sphere cap's is
+/// through its pole.
+#[test]
+fn a_single_loop_spline_cap_meshes_watertight() {
+    let side_net = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/side_net");
+    for file in ["bs-1_flip.step", "spline_cap_cross.step"] {
+        assert_whole_part_meshes_clean(&side_net.join(file));
+    }
+}
+
+/// A B-spline cone in quarters whose rulings meet at the apex, a side collapsed to a point
+/// (#634): the apex vertex is reached at one end of that side and left at the other, but its
+/// two uses were merged, so the ruling into it became a diagonal and each face was refused as
+/// a jump across the surface.
+#[test]
+fn a_spline_cone_to_its_apex_meshes_watertight() {
+    assert_whole_part_meshes_clean(&common::fixtures().join("revolution_cone.step.gz"));
+}
+
+/// A whole sphere bounded by a single vertex loop at its pole (#636): `parts/frames/sphere` and
+/// both spheres of `brep_with_voids` were refused, their loop spanning no area. The face is the
+/// strip between that pole's line and the other's, as a sphere with a vertex loop at each pole.
+#[test]
+fn a_whole_sphere_with_one_vertex_loop_meshes_watertight() {
+    for name in [
+        "parts/frames/sphere.step",
+        "multi_solid/brep_with_voids.step.gz",
+    ] {
+        assert_whole_part_meshes_clean(&common::fixtures().join(name));
+    }
+}
+
+/// A box with spindle-torus caps (#635, #603): each cap's apex is now one of the mesh's
+/// singular points, so its points there are one vertex, and the fins refinement left standing
+/// on edge beside the apex are kept, not dropped as folded (8 and 6 before, 90 and 84 open
+/// mesh edges).
+#[test]
+fn spindle_torus_caps_mesh_watertight_at_their_apexes() {
+    assert_whole_part_meshes_clean(
+        &common::fixtures().join("brep-conformance/spherical_box_with_spindle_caps.step.gz"),
     );
 }
 
@@ -442,7 +628,9 @@ fn assert_outward_mesh(part: &Part, face: usize, mesh: &FaceMesh, d: f64) {
 }
 
 /// Integral knot panels must not stagger the opposite sides of a narrow ribbon
-/// when the part's incident faces share an edge sampling plan.
+/// when the part's incident faces share an edge sampling plan. A run-out ribbon a few µm wide
+/// whose thinned chords sagged across it (faces 8, 10, 143: three times their area, folded) has
+/// its edges unthinned; one narrower than even its samples' chords sag is refused (#639).
 #[test]
 fn whole_part_mesh_preserves_narrow_selected_ribbons() {
     let Some(dir) = common::corpus_dir() else {
@@ -459,6 +647,9 @@ fn whole_part_mesh_preserves_narrow_selected_ribbons() {
         (136, 20024),
         (142, 20284),
         (141, 20250),
+        (8, 3924),
+        (10, 3934),
+        (143, 20317),
     ] {
         assert_eq!(part.face_source(face).unwrap().entity, entity);
         let mesh = meshes[face].as_ref().unwrap();
@@ -471,11 +662,13 @@ fn whole_part_mesh_preserves_narrow_selected_ribbons() {
         );
         assert_eq!(mesh.folded_dropped.0, 0, "face {face} folded");
     }
-    // These two distinct, already inaccurate faces gained inward triangles
-    // with 192 starting segments. Check orientation independently of area.
-    for (face, entity) in [(16, 4301), (138, 20128)] {
+    for (face, entity) in [(3, 1782), (16, 4301), (138, 20128), (140, 20198)] {
         assert_eq!(part.face_source(face).unwrap().entity, entity);
-        assert_outward_mesh(&part, face, meshes[face].as_ref().unwrap(), d);
+        let why = meshes[face].as_ref().unwrap_err().reason.clone();
+        assert!(
+            why.starts_with("it is narrower than its boundary chords' sag"),
+            "face {face}: {why}"
+        );
     }
 }
 

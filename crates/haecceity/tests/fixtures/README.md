@@ -111,7 +111,15 @@ the zone's sense alone is flipped (read naively 208.52, as the two caps outside 
 `cyltorband_1.5_two_T.step` and `cyltorband_1.5_two_F.step` (#619, same `gen3.py`) cap it with
 the band 0 ≤ z ≤ 1.5 of the spindle torus (R = 1, r = 2) between two circles and a disk, volume
 90π + π∫₀^1.5 (1 + √(4 − z²))² dz = 319.662; in `_F` the band's sense alone is flipped (read
-naively 240.705).
+naively 240.705). `cring_-0.5_0.6_two_T.step` and `cring_-0.5_0.6_two_F.step` (#626, from the #619
+review's `gen619c.py`, kept in `~/quiddity-refs/ring-torus-band/`) are a cylinder (r = 2 + √0.75,
+height 10) capped by the band −0.5 ≤ z ≤ 0.6 of a ring torus (R = 2, r = 1) between two
+parallels and a disk, volume 288.045; in `_F` the band's sense alone is flipped (read naively
+248.567, the rest of the torus, whose inner side crosses the disk). `p_cyl_0.01_F.step` (#626, from
+that review's `gen2.py`) is a cylinder (r = 2 + √(1 − 0.01²), from z = −9.99 to 0.01) capped by
+the band 0.01 ≤ z ≤ 0.7 of the same ring torus, a cylinder (r = 2 + √0.51, height 3) and a disk,
+volume 370.529, with the band's sense alone flipped: the rest of the tube pokes through the
+lower cylinder by 5·10⁻⁵, and it reads naively 331.050.
 For #609, from the #607 and #609 reviews' generators (`rv607g/gen.py`, `rv609/gen.py`, synthetic):
 `cross_ok.step` is the box with a correctly oriented void from (−10, −5, −5) to (25, 5, 5),
 crossing the wall at x = 20 (read naively 60500); `cross_ok_rz30.step` is it turned 30° about z.
@@ -144,3 +152,99 @@ third-party geometry): a tube of outer radius 0.5, wall 1e-5 and length 2 along 
 its base centre at about 1.85e5 mm from the origin. Its volume (6.28e-5) is far below what the
 coordinates' round-off times its area allows, so the solid is refused.
 
+
+## Seam-only ball (#623)
+
+`seam_ball.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`queries/curvature-on-spheres`, file `curvatures-587ac19254253518.3ab04099d5927852.step`, written
+by springrep, unchanged: a ball of radius 4.394143392056794 whose one face is bounded by a seam
+meridian alone, used once each way from pole to pole (area 4πr² = 242.64, volume 355.40).
+
+## Post feet on a ball, one along its pole line (#637)
+
+`post_feet_ball_pole.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`fillets/posts-on-a-ball`, file `fillet-post-feet-on-a-ball-c5ac99ffad1f48c8.e86b8a27fdd42506.step`,
+written by springrep, unchanged (SHA-256
+`be5891c2b806e96b9ac6e2537787c37d513d3566836d2730e0abbf1dd4a10415`): a seam-only ball of radius
+8.30 with a filleted square post on it, whose foot passes 0.014 mm beside the seam and within a
+degree of the north pole, so its loop is routed through the pole (ball face area 858.71).
+
+`post_foot_ball_south_pole.step` and `post_foot_ball_pole_r60.step` are original synthetic
+fixtures under Apache-2.0, written by `post_foot_ball_pole.py` here (Python 3, no dependencies;
+the header entities, product and units are `post_feet_ball_pole.step`'s), from the #637
+review's generator. Each is a seam-only ball with a 2 x 2 mm square post standing 3 mm proud,
+its foot x in [-1, 1], y in [0.01, 2], so its near side passes 0.01 mm beside the pole:
+`python3 post_foot_ball_pole.py post_foot_ball_south_pole.step 8 -1 1 0.01 2 south` (radius 8,
+foot at the south pole; meshes clean) and `python3 post_foot_ball_pole.py
+post_foot_ball_pole_r60.step 60 -1 1 0.01 2` (radius 60: the foot's near corners lie within a
+degree of the pole, so the routed stretch cuts across the hole, and the ball face is refused).
+SHA-256: `f7c3db6899c472e82708d12fe748afedbe41419c1c3a5d3a92043db712a6d6bd` and
+`38f77c42008d77e235933466a63340f999c52224ea96e41169df5fd106f494d4`.
+
+## Paraboloid tip and half lemon (#599)
+
+Both are brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) cases written by springrep 2.2.1
+(adapter `54d8ab2e`), unchanged.
+
+`paraboloid_tip.step` is case `booleans/degenerate/conic-meridian-cut-near-its-pole`, file
+`paraboloid-tips-44786d56e997a44c.0d5d145bf97ad721.step`: the paraboloid ρ² = 8z (a degree-2
+B-spline meridian swept by SURFACE_OF_REVOLUTION) cut by a plane normal to its axis 1e-4 from
+the apex (9.9999999999943962e-5 from the written numbers), with a seam to the apex. Volume
+π·8h²/2 = 1.2566370614345e-7, area 0.0050265796613987.
+
+`half_lemon.step` is case `booleans/lemon-and-apple`, file
+`lemons-and-apples-dccd907bf4b71bc5.4da3b71c4e7b8701.step`: a circle of radius 5 whose centre lies
+3 from the axis, its arc between the poles (4 either side) revolved as a rational B-spline, halved
+by a plane through the axis. Its one loop is the two meridians, pole to pole, with no seam.
+Volume 28.649833738686298, area 60.632951706188067 (closed forms in the test).
+
+`horn_181_noisy.step` comes from the #599 review's synthetic generator
+(`~/quiddity-refs/horn-revolve-winding/gen.py`, saved as `repro_horn181_branch_wrong.step`, no
+third-party geometry): the disc of radius 1.5 tangent to the axis (centre 1.5 from it), as one
+rational B-spline circle from the axis point, swept by SURFACE_OF_REVOLUTION and revolved 181°,
+closed by two planes. Its edges' control points and vertices are offset by up to 1e-9 (inside the
+file's 1e-7 tolerance). Volume 181°·1.5·π·1.5² = 33.49496993619701, area 58.797126856083416.
+
+`horn_1_noisy.step` (#651) comes from the same generator, unchanged (`NOISE=1e-12 SEED=1
+ONLY=horn`, file `horn_a1_b37_z-1.step`, no third-party geometry): the same disc revolved 1°
+from 37° about −z, its edges' control points and vertices offset by up to 1e-12. Volume
+1°·1.5·π·1.5² = 0.18505508252042546, area 14.383907051181303.
+
+`tangent_to_axis_270.step` (#599) is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`constructions/revolve-tangent-to-axis`, file
+`tangent-to-axis-561faa1207cd6a22.4839bda87344c39c.step`, written by springrep, unchanged: a
+profile that touches the axis at an interior knot, revolved 270°. Volume 2131.8345506353020,
+area 1024.7673898409352 by an independent 40-digit (mpmath) integration of the file's profile;
+the suite's reference agrees (2131.834550635302, 1024.7673898409355).
+
+`lemon_stack_225_noisy.step` (#660) comes from the #599 review's variant of that generator
+(`~/quiddity-refs/horn-revolve-winding/gen651.py`, run as `NOISE=1e-9 SEED=3
+ONLY=sph2,sph3,lem2,ring ANGLES=1,45,90,135,179,180,181,200,225,270,300,315,359 python3 gen651.py
+S/M_1e-9`, file `lem2_a225_b0_z1.step`, unchanged, no third-party geometry): two lemons stacked
+on the axis (arcs of radius 5 whose centres lie 3 from it, poles at z = −4, 4 and 12) as one
+rational B-spline profile touching the axis at an angle at its interior knot, swept by
+SURFACE_OF_REVOLUTION and revolved 225°, closed by two planes. Its edges' control points and
+vertices are offset by up to 1e-9. Volume 71.62458434671565, area 140.39999881542974 (40-digit
+mpmath on the exact profile; closed forms in the test).
+
+`bow_apple_noisy.step` (#659) comes from the same review's bow generator
+(`~/quiddity-refs/horn-revolve-winding/bow.py`, beside `gen.py` and `head.txt`, run as
+`NOISE=1e-10 SEED=1 python3 bow.py B_1e-10`, file `bow_apple_a90_c200_b37.step`, unchanged, no
+third-party geometry): one face of the apple (an arc of radius 5 whose centre lies 3 from the
+axis, the long way round between poles at z = ±4) over two 90° sectors, from 37° and from 237°,
+whose one loop reaches each pole twice, closed by four planes. Its edges' control points and
+vertices are offset by up to 1e-10. Volume 768.8701638203881, area 603.7860663976063 (40-digit
+mpmath on the exact profile).
+
+## Noisy seam on a closed B-spline tube (#600)
+
+`seam_tube_noisy.step` is an original synthetic Apache-2.0 fixture written by
+`seam_tube_noisy.py` (`python3 seam_tube_noisy.py seam_tube_noisy.step`, no third-party
+geometry), after the twisted sweeps of brep-conformance 3.0.1
+`constructions/sweep-heavily-twisted`: a straight tube of radius 1 and length 10 along +z, capped
+by two planes. Its side is one rational B-spline face, an exact circle round v (closed,
+clockwise seen from +z, so S_u × S_v points out) and a clamped uniform cubic with 40 spans along
+u, bounded by its two rim circles and a seam edge walked out along v = 0 and back along v = 1.
+The seam edge is the surface's v = 0 row with its inner control points nudged ±1e-11 mm round
+the tube, alternately, as a sweep's separately fitted seam curve strays from the iso-line.
+Volume 10π = 31.41592653589793, area 22π = 69.11503837897544.

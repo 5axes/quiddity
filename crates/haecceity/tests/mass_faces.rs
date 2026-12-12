@@ -324,6 +324,42 @@ fn narrow_parameter_sheet_has_analytic_area() {
     relative(part.face_mass(0).unwrap()[1], 1e9, 1e-6);
 }
 
+/// #622: a pit one control point deep in a dense B-spline top face, narrower than the spacing
+/// of the face's samples, is measured, and a void poking into it is refused. The pit's volume
+/// is the control point's depth times the integral of its basis product, (40/57 mm)².
+#[test]
+fn a_narrow_pit_in_a_spline_face_is_measured_and_a_void_crossing_it_refused() {
+    let part = read_step_file(&common::fixtures().join("bspline_pit.step.gz")).unwrap();
+    let (volume, _) = part.solid_mass(0).unwrap();
+    relative(volume, 64000.0 - 33.75 * (40.0f64 / 57.0).powi(2), 1e-12);
+    let crossed =
+        read_step_file(&common::fixtures().join("bspline_pit_void_cross.step.gz")).unwrap();
+    assert_eq!(crossed.solid_mass(0), None);
+}
+
+/// #629: a bicubic face with a C0 knot (multiplicity 3, or #649 a double one whose two control
+/// rows coincide, or #657 nearly coincide) across v, the outer parameter of its boundary integral, has the area of an independent tensor Gauss–Legendre quadrature per knot
+/// span (24 points, 8 sub-panels; 4 sub-panels agree to 7e-14).
+#[test]
+fn a_c0_knot_across_the_outer_parameter_keeps_the_exact_area() {
+    for (name, want) in [
+        ("bspline_kink_v.step.gz", 23.250386198258425),
+        ("bspline_kink_v_flat.step.gz", 2.4213967365234996),
+        // Folded back on itself at the crease, its other sheet within 3e-4 of the boundary:
+        // how close each side's inversion lands does not tell which side a point is on.
+        ("bspline_fold_rational.step.gz", 2.03964895830801),
+        // #649: a 5° crease made from two coincident control rows at a double knot, not a
+        // knot of full multiplicity (72% too little before).
+        ("bspline_crease_coincident.step.gz", 2.2941991863922766),
+        // #657: the same crease with no two rows coinciding: 1e-9 of the net apart, and one
+        // column 0.01 mm further (72% too little before). The reference is graded toward v = 0.5.
+        ("bspline_crease_near.step.gz", 2.296556916518097),
+    ] {
+        let part = read_step_file(&common::fixtures().join(name)).unwrap();
+        relative(part.face_mass(0).unwrap()[0], want, 1e-12);
+    }
+}
+
 #[test]
 fn rational_parameter_stretch_preserves_rectangle_integrals() {
     use haecceity::brep::{Edge, Face, Loop};
@@ -1348,4 +1384,27 @@ fn far_from_origin_thin_wall_is_refused() {
     let moved = part.transformed_carrying_integrals(&at).unwrap();
     assert!(moved.solid_mass(0).is_none() && moved.volume_centroid().is_none());
     assert!(moved.solid_inertia(0).is_none());
+}
+
+/// #600: a tube whose side is a rational B-spline closed round its circle (v), with 40 cubic
+/// spans along its axis (u), bounded by its rims and a seam walked out along v = 0 and back
+/// along v = 1. The seam edge strays from the iso-line by 1e-11 mm (README), as a sweep's fitted
+/// seam does: each of its nodes read that as motion across the inner integral's line, and ran
+/// an inner integral across the spans (582,496 work units; brep-conformance's twisted sweeps,
+/// with 1,388 spans, took 2.4e9 and 700 s). Along the seam v does not move, so it costs no inner
+/// integrals: the tube answers well inside a budget it overran, at its exact volume and area.
+#[test]
+fn a_seam_walked_out_and_back_costs_no_inner_integrals() {
+    let part = read_step_file(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/seam_tube_noisy.step"),
+    )
+    .unwrap()
+    .with_integration_budget(150_000);
+    let budget = part.integration_budget().unwrap();
+    assert!(budget.refused.is_empty(), "{:?}", budget.work);
+    let (volume, area) = part.solid_mass(0).expect("solid mass");
+    let pi = std::f64::consts::PI;
+    relative(volume, pi * 10.0, 1e-13);
+    relative(area, 2.0 * pi * 10.0 + 2.0 * pi, 1e-13);
 }

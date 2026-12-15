@@ -70,7 +70,7 @@ const KNOWN_FOLDED: &[(&str, f64, &str)] = &[
     (
         "cadgenbench_inputs/cgb242.step.gz",
         0.1,
-        "torus cusps as in cgb207 (faces 422, 426, 429, 430: the chord along the top circle \
+        "torus cusps as in cgb207 (faces 422, 426, 429: the chord along the top circle \
          cannot be divided, its samples stray past the circle), and slivers at B-spline corners",
     ),
     (
@@ -114,6 +114,9 @@ const KNOWN_REFUSALS: &[(&str, &[usize])] = &[
         &[3, 16, 138, 140],
     ),
     ("cadgenbench_inputs/cgb202.step.gz", &[399]),
+    // A torus cusp as in KNOWN_FOLDED: refinement converges, but the triangles left out folded
+    // against the chord along the top circle cover 5.3% of its meshed area (#717).
+    ("cadgenbench_inputs/cgb242.step.gz", &[430]),
     ("inventory_refusal/14052.step.gz", &[1]),
 ];
 
@@ -220,24 +223,96 @@ fn an_unconverged_ribbon_is_meshed_once() {
     );
 }
 
+/// A line edge on a B-spline whose parameter runs unevenly along it (a repeated control row:
+/// x = 20u² from u = 0) has only its two ends as samples, and its points between them sat at
+/// even u, up to 5 mm from where they are: a triangle in each of 13 columns folded, 31% of the
+/// face (#717). Each point now sits at its own parameters, and the slab meshes watertight with
+/// the face's exact area, 20√405.
+#[test]
+fn edge_points_between_samples_sit_at_their_own_parameters() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/slab_top_still_row.step");
+    let part = read_step_file(&path).unwrap();
+    let meshes = part.mesh(deflection(&part), ANGULAR);
+    let top = meshes[1].as_ref().unwrap();
+    assert_eq!(top.folded_dropped.0, 0);
+    let exact = 20.0 * 405f64.sqrt();
+    assert!((top.area() - exact).abs() <= 1e-9 * exact, "{}", top.area());
+    for (k, &(u, v)) in top.uv.iter().enumerate() {
+        let off = geom::dist(part.faces[1].surface.value(u, v), top.points[k]);
+        assert!(off <= 1e-9, "point {k} at ({u}, {v}) is {off:.3e} off");
+    }
+    assert!(meshes.iter().all(|m| m.is_ok()));
+    assert_eq!(
+        haecceity::mesh::open_edges(&meshes).iter().sum::<usize>(),
+        0
+    );
+}
+
+/// A circle edge that starts at a sphere's pole kept one chord from the pole to a point a
+/// millimetre out, across the samples inside the pole's window: the cap filled the gap between
+/// that chord and the surface with fins folded against it, and the mesh was open there (#635).
+/// The samples at the window's edge are now kept, and the cut ball meshes watertight.
+#[test]
+fn an_edge_from_a_sphere_pole_is_kept_to_the_pole_window() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/sphere_cut_through_pole.step");
+    let part = read_step_file(&path).unwrap();
+    let meshes = part.mesh(deflection(&part), ANGULAR);
+    for m in &meshes {
+        let m = m.as_ref().unwrap();
+        assert_eq!(m.folded_dropped.0, 0);
+        assert!(m.converged);
+    }
+    assert_eq!(haecceity::mesh::open_edges(&meshes), vec![0; meshes.len()]);
+}
+
+/// A face whose refinement converges but whose triangles left out folded still cover more than
+/// 2% of its meshed area is refused, as one that stops short is (#717): the B-spline crease
+/// folded 5° from itself leaves out 3.3% of it.
+#[test]
+fn a_converged_face_folded_over_a_material_share_is_refused() {
+    let part =
+        read_step_file(&common::fixtures().join("bspline_crease_coincident.step.gz")).unwrap();
+    let meshes = part.mesh(deflection(&part), ANGULAR);
+    let refusal = meshes[0].as_ref().unwrap_err();
+    assert_eq!(
+        refusal.reason,
+        "its mesh folds back over a material share of it"
+    );
+}
+
 /// The same ribbon at a tenth of that deflection: the vertex cap stops its refinement while
 /// the surface still lies more than ten deflections from the mesh, so the face is refused
 /// rather than meshed with folds over much of it, and it is not meshed again with its edges'
-/// spatial samples, which would not change that (#638).
+/// spatial samples, which would not change that (#638). At a hundred times that deflection and
+/// an angular deflection of 0.1 the cap stops it within ten deflections of the surface, but its
+/// triangles left out folded cover 3.3% of it and those kept cover 5.6% more than its exact
+/// area: it is refused too, and not meshed again either (#671).
 #[test]
 fn a_face_far_off_at_the_vertex_cap_is_refused() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/twisted-ribbon-unconverged.step.gz");
     let part = read_step_file(&path).unwrap();
-    let before = haecceity::mesh::face_meshings();
-    let meshes = part.mesh(0.004612, ANGULAR);
-    let meshings = haecceity::mesh::face_meshings() - before;
-    let refusal = meshes[0].as_ref().unwrap_err();
-    assert_eq!(
-        refusal.reason,
-        "its refinement stalls far off the surface at this deflection"
-    );
-    assert_eq!(meshings, 1, "the refused face was meshed {meshings} times");
+    for (deflection, angular, reason) in [
+        (
+            0.004612,
+            ANGULAR,
+            "its refinement stalls far off the surface at this deflection",
+        ),
+        (
+            4.612,
+            0.1,
+            "its refinement stalls with its mesh folded over a material share of it",
+        ),
+    ] {
+        let before = haecceity::mesh::face_meshings();
+        let meshes = part.mesh(deflection, angular);
+        let meshings = haecceity::mesh::face_meshings() - before;
+        let refusal = meshes[0].as_ref().unwrap_err();
+        assert_eq!(refusal.reason, reason, "at {deflection}");
+        assert_eq!(meshings, 1, "the refused face was meshed {meshings} times");
+    }
 }
 
 #[test]
@@ -1254,6 +1329,71 @@ fn samples_beside_a_collapsed_side_invert_onto_their_edge() {
     }
 }
 
+/// Tiny B-spline caps beside a side collapsed to a point (`lemon_tip`, `paraboloid_tip`,
+/// README), bounded by their seam used both ways and a rim circle (#643, #644). The rim's
+/// samples next to the seam were inverted to the domain's end, crawling along the seam towards
+/// the point, up to a rim radius (0.013 and 0.028 mm) off it, so the loop crossed itself and
+/// the cap was refused. Each part now meshes watertight, folding nothing, the cap within 1% of
+/// its exact area.
+#[test]
+fn a_tiny_cap_beside_a_collapsed_side_meshes_watertight() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for name in ["lemon_tip.step", "paraboloid_tip.step"] {
+        let part = read_step_file(&dir.join(name)).unwrap();
+        let meshes = part.mesh(deflection(&part), ANGULAR);
+        assert_eq!(
+            haecceity::mesh::open_edges(&meshes),
+            vec![0; meshes.len()],
+            "{name}"
+        );
+        for mesh in &meshes {
+            assert_eq!(mesh.as_ref().unwrap().folded_dropped.0, 0, "{name}");
+        }
+        meshed(&part, 0, name);
+    }
+}
+
+/// A spheroid cap whose one loop starts and ends at its pole (`spheroid_cap_rim`, README) is
+/// closed along its collapsed side (#633), from the loop's last u back to its first. Its first
+/// u there was 3.3e-31, and the closing run ended at 0 (`4 + (3.3e-31 - 4)` rounds), so the
+/// polygon stepped back east at the corner, inside out, and the cap meshed with a hole there
+/// (6 open sides, #647). The part now meshes watertight, folding nothing, the cap within 1% of
+/// its exact area.
+#[test]
+fn a_cap_closed_along_its_collapsed_side_meshes_without_a_corner_hole() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spheroid_cap_rim.step");
+    let part = read_step_file(&path).unwrap();
+    let meshes = part.mesh(deflection(&part), ANGULAR);
+    assert_eq!(haecceity::mesh::open_edges(&meshes), vec![0; meshes.len()]);
+    for mesh in &meshes {
+        assert_eq!(mesh.as_ref().unwrap().folded_dropped.0, 0);
+    }
+    meshed(&part, 0, "spheroid_cap_rim");
+}
+
+/// Faces 2 and 3 of `tangent_to_axis_seam_crack` (README) run along a seam to a side collapsed
+/// to a point. Beside it refinement crowds points against the seam, each a hair (1e-8) off its
+/// line, in a fan from a seam point; the last triangle along the seam, flat in parameter space
+/// and standing on edge, was left out as folded because one corner is an edge point, and the
+/// mesh cracked there (one fold and 3 open sides on each face, #645). It is kept as such a
+/// triangle off the edges is: the part meshes watertight, folding nothing, each face within 1%
+/// of its exact area.
+#[test]
+fn a_sliver_fanned_along_a_seam_is_kept() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tangent_to_axis_seam_crack.step");
+    let part = read_step_file(&path).unwrap();
+    let meshes = part.mesh(deflection(&part), ANGULAR);
+    assert_eq!(haecceity::mesh::open_edges(&meshes), vec![0; meshes.len()]);
+    for mesh in &meshes {
+        assert_eq!(mesh.as_ref().unwrap().folded_dropped.0, 0);
+    }
+    for face in [2, 3] {
+        meshed(&part, face, "tangent_to_axis_seam_crack");
+    }
+}
+
 #[test]
 fn selected_affine_strip_keeps_its_interior_offset() {
     let part = haecceity::read_step(include_bytes!("fixtures/selected-affine-strip.step")).unwrap();
@@ -1427,6 +1567,121 @@ fn a_spline_edge_across_its_seam_meshes_to_a_fine_deviation() {
         for (k, &(u, v)) in mesh.uv.iter().enumerate() {
             let off = geom::dist(surface.value(u.rem_euclid(period), v), mesh.points[k]);
             assert!(off <= 0.02, "{deflection}: vertex {k} {off}");
+        }
+    }
+}
+
+/// NIST STC 06 face 33, a hemisphere whose one loop is the equator, closed through its pole
+/// along the seam meridian (#679). At 0.01 of the diagonal (4.05 mm) the meridian's quarter arc
+/// sags 3.7 mm, inside the deflection: left one chord, refinement crowded points against it and
+/// each triangle there stood in the meridian's plane over the arc's segment, on both sides of
+/// the seam, 8.6% over its exact area (refused); at 0.05, 7% over and kept. The meridian is now
+/// sampled to the angular deflection, as an edge is: the face meshes, converged, with no fold,
+/// within 1% over its exact area and short of it only by its chords.
+#[test]
+fn a_hemisphere_closed_through_its_pole_meshes_its_area_at_coarse_deflections() {
+    let part =
+        read_step_file(&common::fixtures().join("ap242/nist/nist_stc_06_asme1_ap242-e3.stp.gz"))
+            .unwrap();
+    let face = 33;
+    let exact = part.face_mass(face).unwrap()[0];
+    let diagonal = part.bounds().diagonal();
+    for share in [0.01, 0.05] {
+        let mesh = part
+            .mesh(share * diagonal, ANGULAR)
+            .swap_remove(face)
+            .unwrap_or_else(|e| panic!("{share}: {e}"));
+        let ratio = mesh.area() / exact;
+        assert!(mesh.converged && mesh.folded_dropped.0 == 0, "{share}");
+        assert!((0.97..=1.01).contains(&ratio), "{share}: {ratio}");
+    }
+}
+
+/// NIST FTC 07's ball ends (spheres of radius 1.524) at 0.01 of the diagonal (4.27 mm, more
+/// than their diameter, #684). An edge chord across the window by a sphere's pole, where the
+/// sphere has no parameters, took the face's first pole within the deflection of the skipped
+/// samples, and the far pole was too: the edge's point there was put across the ball, a fin
+/// 3 mm long through both its faces (the cylinder beside it 124% over, with a fold of 176 mm²
+/// left out). The pole the samples lie by is taken: no face there folds or covers
+/// more than 1% beyond its exact area.
+#[test]
+fn an_edge_by_a_small_spheres_pole_keeps_its_points_on_the_edge() {
+    let part =
+        read_step_file(&common::fixtures().join("ap242/nist/nist_ftc_07_asme1_ap242-e2.stp.gz"))
+            .unwrap();
+    let meshes = part.mesh(0.01 * part.bounds().diagonal(), ANGULAR);
+    for face in [26, 70, 171, 172, 173, 273] {
+        let mesh = meshes[face].as_ref().unwrap();
+        let exact = part.face_mass(face).unwrap()[0];
+        assert!(
+            mesh.area() <= 1.01 * exact && mesh.folded_dropped.0 == 0,
+            "face {face}: {} for {exact}, {:?} folded",
+            mesh.area(),
+            mesh.folded_dropped
+        );
+    }
+}
+
+/// A quarter ball of radius 0.5 (`quarter_sphere_small`, README): its sphere face is bounded by
+/// two half-meridian edges from pole to pole, each shared with a plane. At 0.001 of the
+/// diagonal an edge's chord from the pole vertex to its next point sags past the deflection at
+/// its middle, so the sphere divided that side alone while the plane kept the chord: four open
+/// sides on the sphere and one on each plane (#686). The side is that edge's chord, kept by
+/// both faces: at 0.001, 0.01 and 0.1 of the diagonal the part meshes watertight, folding
+/// nothing, each face within 1% of its exact area.
+#[test]
+fn a_spheres_edge_chord_from_its_pole_vertex_is_kept_by_both_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/quarter_sphere_small.step");
+    let part = read_step_file(&path).unwrap();
+    for share in [0.001, 0.01, 0.1] {
+        let meshes = part.mesh(share * part.bounds().diagonal(), ANGULAR);
+        assert_eq!(
+            haecceity::mesh::open_edges(&meshes),
+            vec![0; meshes.len()],
+            "{share}"
+        );
+        for (face, mesh) in meshes.iter().enumerate() {
+            let mesh = mesh.as_ref().unwrap();
+            let exact = part.face_moments(face).unwrap().area;
+            assert_eq!(mesh.folded_dropped.0, 0, "{share} face {face}");
+            assert!(
+                (mesh.area() - exact).abs() <= 0.01 * exact,
+                "{share} face {face}: {} against {exact}",
+                mesh.area()
+            );
+        }
+    }
+}
+
+/// A 270° revolve of half an ellipse about its axis (`spheroid_270`, README): its face lies on a
+/// surface of revolution of the whole ellipse, a B-spline closed both ways with a pole at a side
+/// of its v range and one at an interior knot, and runs from pole to pole between two meridian
+/// edges. Its loop was unwrapped the short way round each pole, so the mesh covered the 90°
+/// complement, 66.7% short and kept (#689). At 0.001, 0.01 and 0.1 of the diagonal the part now
+/// meshes watertight, folding nothing, each face within 1.5% of its exact area (the angular
+/// deflection's shortfall at the coarsest).
+#[test]
+fn a_spheroid_over_half_a_turn_meshes_its_own_side_of_the_poles() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spheroid_270.step");
+    let part = read_step_file(&path).unwrap();
+    for share in [0.001, 0.01, 0.1] {
+        let meshes = part.mesh(share * part.bounds().diagonal(), ANGULAR);
+        assert_eq!(
+            haecceity::mesh::open_edges(&meshes),
+            vec![0; meshes.len()],
+            "{share}"
+        );
+        for (face, mesh) in meshes.iter().enumerate() {
+            let mesh = mesh.as_ref().unwrap();
+            let exact = part.face_moments(face).unwrap().area;
+            assert_eq!(mesh.folded_dropped.0, 0, "{share} face {face}");
+            assert!(
+                (mesh.area() - exact).abs() <= 0.015 * exact,
+                "{share} face {face}: {} against {exact}",
+                mesh.area()
+            );
         }
     }
 }

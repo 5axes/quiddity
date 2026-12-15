@@ -227,6 +227,45 @@ SURFACE_OF_REVOLUTION and revolved 225°, closed by two planes. Its edges' contr
 vertices are offset by up to 1e-9. Volume 71.62458434671565, area 140.39999881542974 (40-digit
 mpmath on the exact profile; closed forms in the test).
 
+`lemon_stack_180.step` (#666), `lemon_stack4_270_noisy.step`, `lemon_stack_open_225_noisy.step`
+and `lemon_stack4_open_90_noisy.step` (#660) come from
+`~/quiddity-refs/horn-revolve-winding/gen660.py` (`gen651.py` with three more profiles: `lem3`,
+`lem4` and `sph4`, stacks of three and four lemons and of four spheres; no third-party geometry),
+unchanged, each run in its own output directory:
+
+- `lemon_stack_180.step`: `NOISE=0 ONLY=lem2 ANGLES=180 python3 gen660.py M_0`, file
+  `lem2_a180_b300_z1.step`. The two stacked lemons above revolved 180° from 300°, no noise.
+  Volume 57.299667477372516, area 121.26590341237603.
+- `lemon_stack4_270_noisy.step`: `NOISE=1e-9 SEED=2 ONLY=lem4 ANGLES=90,200,270 python3
+  gen660.py P_1e-9_2`, file `lem4_a270_b0_z1.step`. Four lemons stacked on the axis (poles at
+  z = −4, 4, 12, 20 and 28) as one rational B-spline profile touching the axis at its three
+  interior knots, revolved 270°, closed by two planes, edges off by up to 1e-9. Volume
+  171.89900243211756, area 319.06818843696686.
+- `lemon_stack_open_225_noisy.step`: `OPEN=1 NOISE=1e-9 SEED=3 ONLY=lem2,lem4 ANGLES=90,225
+  python3 gen660.py O_1e-9_3`, file `lem2_a225_b0_z1.step`. The two stacked lemons' revolved
+  face alone over 225°, an open shell (SHELL_BASED_SURFACE_MODEL), edges off by up to 1e-9.
+  Area 95.67047701526852.
+- `lemon_stack4_open_90_noisy.step`: `OPEN=1 NOISE=1e-9 SEED=2 ONLY=lem2,lem4 ANGLES=90,225
+  python3 gen660.py O_1e-9_2`, file `lem4_a90_b300_z1.step`. The four stacked lemons' revolved
+  face alone over 90° from 300°, an open shell, edges off by up to 1e-9. Area
+  76.53638161221481.
+
+Volumes and areas by 40-digit mpmath on the exact profile; closed forms in the test.
+
+`lemon_stack_knots_90.step`, `lemon_stack_knots_90_300.step` and `lemon_stack_knots_open_90.step`
+(#660) come from `~/quiddity-refs/horn-revolve-winding/rv666/gen666.py` (the #660 review's
+generator; profile `lem2k`: the two stacked lemons above as one rational B-spline whose knot
+spans beside each pole cover 1e-4 and 1e-6 radians), unchanged, each run in its own output
+directory:
+
+- `lemon_stack_knots_90.step`: `NOISE=0 ONLY=lem2k python3 gen666.py K_0`, file
+  `lem2k_a90_b0_z1.step`. Revolved 90°, closed by two planes, no noise. Volume
+  28.649833738686258, area 82.99771260626864.
+- `lemon_stack_knots_90_300.step`: the same run, file `lem2k_a90_b300_z1.step`: revolved 90°
+  from 300°. Volume and area as above.
+- `lemon_stack_knots_open_90.step`: `OPEN=1 NOISE=0 ONLY=lem2k python3 gen666.py O_K_0`, file
+  `lem2k_a90_b0_z1.step`: the revolved face alone, an open shell. Area 38.268190806107405.
+
 `bow_apple_noisy.step` (#659) comes from the same review's bow generator
 (`~/quiddity-refs/horn-revolve-winding/bow.py`, beside `gen.py` and `head.txt`, run as
 `NOISE=1e-10 SEED=1 python3 bow.py B_1e-10`, file `bow_apple_a90_c200_b37.step`, unchanged, no
@@ -235,6 +274,15 @@ axis, the long way round between poles at z = ±4) over two 90° sectors, from 3
 whose one loop reaches each pole twice, closed by four planes. Its edges' control points and
 vertices are offset by up to 1e-10. Volume 768.8701638203881, area 603.7860663976063 (40-digit
 mpmath on the exact profile).
+
+`crescent_225.step` (#677) comes from the #660 review's crescent generator
+(`~/quiddity-refs/horn-revolve-winding/rv666/gen666-moons.py`, run as
+`NOISE=0 ONLY=moon33 python3 gen666-moons.py M_0`, file `moon33_a225_b0_z1.step`, unchanged, no
+third-party geometry): one face whose profile runs out from the pole at z = −4 to the pole at
+z = 4 on the lemon's arc (radius 5, centre 3 from the axis) and back on a second arc (radius
+√(3.3² + 16), centre 3.3 from the axis), one rational B-spline touching the axis at its middle
+knot, revolved 225° and closed by two planes. No noise. Volume 4.201195822009214, area
+93.72320520767818 (40-digit mpmath on the exact profile).
 
 ## Noisy seam on a closed B-spline tube (#600)
 
@@ -248,3 +296,87 @@ u, bounded by its two rim circles and a seam edge walked out along v = 0 and bac
 The seam edge is the surface's v = 0 row with its inner control points nudged ±1e-11 mm round
 the tube, alternately, as a sweep's separately fitted seam curve strays from the iso-line.
 Volume 10π = 31.41592653589793, area 22π = 69.11503837897544.
+
+## Cylinder sliver (#670)
+
+`cylinder_sliver.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`booleans/tolerance/crossing-cylinders-overlapping-by-a-hair`, file
+`crossing-near-tangent-3fa5af7a9fbb45fe.289c92b260eec16d.step`, written by springrep, unchanged
+(SHA-256 `fd35ede1fca93f51126e08e8b9df829c2b365812a17d27c0c508ca103bf82a96`): the lens where two
+perpendicular cylinders (radii 5.343465483890151 and 5.142610477007706, axes
+10.486043828802815 apart) overlap by about 3.2e-5 mm. Its two faces share one closed B-spline
+edge, each with its own pcurve; the two lifts lie about 1e-11 mm apart.
+
+The exact values in `a_cylinder_sliver_is_its_exact_lens` are the lens of the two cylinders as
+written, computed with mpmath at 50 digits (closed-form inner integrals, tanh-sinh outer) by the
+independent #670 checker (`compute_lib.cyl_mp` and `assemble`), for the file as written and for
+the copy whose CARTESIAN_POINTs are moved by (−40, 25, 7) and written back as shortest
+round-trip decimals, as the test does. Volumes 1.7003197999544108e-8 and 1.7003198001660769e-8
+(the translated copy's coordinates round differently).
+
+## Tiny caps beside a collapsed side (#643, #644)
+
+`lemon_tip.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`booleans/lemon-and-apple`, file `lemons-and-apples-da3ba929a2cc7544.b653a296929b0df1.step`,
+written by springrep, unchanged (SHA-256
+`169e60c2f89d7667fb7db0661eddeef95919aa0b2700e348a67c6ca681c88229`): a lemon's arc (a circle of
+radius 5) revolved as a B-spline surface and cut by a plane beside its pole, leaving a cap whose
+rim has radius 0.0133, bounded by its seam used both ways and the rim circle (cap area
+6.9447e-4 by `Part::face_moments`). `paraboloid_tip.step` (#599, above) is the same shape on a
+paraboloid.
+
+## Spheroid cap with a filleted rim (#647)
+
+`spheroid_cap_rim.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`fillets/turned-rim-on-a-sphere-spheroid-or-torus`, file
+`fillet-spheroid-cap-rim-93d82ce2bac75c52.5ec5136dd98b0c7e.step`, written by springrep, unchanged
+(SHA-256 `bf21c939193a134f3cabafdd2671bc8148d34934166b04814c479af941cdaa75`): a spheroid (an
+ellipse of semi-axes 3 and 2 revolved as a B-spline surface) cut by a plane, its rim filleted
+with a torus. The spheroid face's one loop runs from its pole down its seam, round the fillet's
+rim and back up the seam (face 0 area 11.804 by `Part::face_moments`).
+
+## Seam beside a collapsed side (#645)
+
+`tangent_to_axis_seam_crack.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`constructions/revolve-tangent-to-axis`, file
+`tangent-to-axis-7bca68f69e2ebafe.cb61bebd20ce6106.step`, written by springrep, unchanged
+(SHA-256 `49e4c5e0058ce6b8ba317841bec816f74ef37e0e56f0e48bf5e47b8426f84241`): a profile
+touching the axis, revolved as B-spline surfaces; faces 2 and 3 (area 22.4253 each by
+`Part::face_moments`) each run along a seam to a side collapsed to a point.
+
+## Small quarter ball (#686)
+
+`quarter_sphere_small.step` is an original synthetic fixture under Apache-2.0, built by
+`quarter_sphere_small.py` (build123d 0.11.0, OCCT 7.9 STEP export): a ball of radius 0.5 less
+the half-spaces x < 0 and y < 0. Its sphere face (area π/4 = 0.7853981634) is bounded by two
+half-meridian edges running from pole to pole, each shared with a plane face (half-discs of
+area π/8 = 0.3926990817).
+
+## 270° spheroid (#689)
+
+`spheroid_270.step` is an original synthetic fixture under Apache-2.0, built by
+`spheroid_270.py` (build123d 0.11.1, OCCT 7.9 STEP export): half an ellipse of semi-axes 0.5
+across the z axis and 1 along it, revolved 270° about z. Its curved face (area 4.0272066240 by
+`Part::face_moments` and the prolate spheroid's closed form × 3/4) lies on a surface of
+revolution of the whole ellipse and runs from pole to pole between two meridian edges, each
+shared with a plane face (half-ellipses of area π/4 = 0.7853981634).
+
+## Slab under a B-spline top with a repeated control row (#717)
+
+`slab_top_still_row.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`step/read-each-kind-of-spline-surface`, file
+`fixture-slab-top-still-row-733b4aff4f0289b6.1792a23d36a0bb68.step`, written by springrep,
+unchanged (SHA-256 `fc2f1977f9dac2b8b82c9a146c954bb5ed618812e79e59d8653b867433a5eb92`): a
+20 × 20 slab whose top is a degree (2, 1) B-spline face over its whole domain, its first two
+control rows equal, so x = 20u² up to u = 0.5 along each row. The top is flat, its normal
+(−2, −1, 20): its area is 20√405 = 402.4922359…, and the slab's volume 2600. Its edges along x
+are straight lines, and their parameter curves run as √x.
+
+## Sphere cut through its pole (#635)
+
+`sphere_cut_through_pole.step` is brep-conformance 3.0.1 (MIT/Apache-2.0, synthetic) case
+`booleans/degenerate/sphere-cut-beside-or-through-a-pole`, file
+`sphere-pole-cuts-5aab06beb325a672.e27c39020ee2dc7f.step`, written by springrep, unchanged
+(SHA-256 `9e7de6170190a5f0f3afbae206401e4912fbf02e9855e97a60909d21624a9a32`): a ball of radius
+10 cut by a plane 7.071 from its centre whose circle (radius 7.071) runs through the sphere's
+pole, where its one vertex lies. Face 0 is the spherical cap, face 1 the plane disc.

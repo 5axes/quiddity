@@ -549,7 +549,7 @@ pub struct Part {
     pub(super) selected_curves: OnceLock<Vec<OnceLock<super::mass::SelectedCurve>>>,
     pub(super) selected_curve_pool: super::mass::SelectedCurvePool,
     valid_solids: OnceLock<Vec<bool>>,
-    bad_faces: OnceLock<Vec<Vec<usize>>>,
+    bad_faces: OnceLock<Vec<OnceLock<Vec<usize>>>>,
     unresolved_faces: Vec<usize>,
     unresolved_edges: Vec<usize>,
     face_sources: Vec<Source>,
@@ -1809,13 +1809,54 @@ impl Part {
 
     /// The face's distinct edges in loop order (build123d `face.edges()`): a seam once.
     pub fn face_edges(&self, face: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        for lp in &self.faces[face].loops {
-            for &(e, _) in &lp.edges {
-                if !out.contains(&e) {
-                    out.push(e);
+        let loops = &self.faces[face].loops;
+        let total: usize = loops.iter().map(|lp| lp.edges.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        if total <= 16 {
+            for lp in loops {
+                for &(e, _) in &lp.edges {
+                    if !out.contains(&e) {
+                        out.push(e);
+                    }
                 }
             }
+            return out;
+        }
+        let (mut min, mut max) = (usize::MAX, 0);
+        for lp in loops {
+            for &(e, _) in &lp.edges {
+                min = min.min(e);
+                max = max.max(e);
+            }
+        }
+        if max - min < 4096 {
+            let mut bits = [0u64; 64];
+            for lp in loops {
+                for &(e, _) in &lp.edges {
+                    let k = e - min;
+                    let mask = 1u64 << (k & 63);
+                    let word = &mut bits[k >> 6];
+                    if *word & mask == 0 {
+                        *word |= mask;
+                        out.push(e);
+                    }
+                }
+            }
+            return out;
+        }
+        for lp in loops {
+            out.extend(lp.edges.iter().map(|&(e, _)| e));
+        }
+        let mut sorted = out.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.len() < out.len() {
+            let mut seen = vec![false; sorted.len()];
+            out.retain(|e| {
+                sorted
+                    .binary_search(e)
+                    .is_ok_and(|i| !std::mem::replace(&mut seen[i], true))
+            });
         }
         out
     }
@@ -2009,22 +2050,15 @@ impl Part {
     /// loops that cross or are wound against the outward normal ([`crate::validity`], planar
     /// faces).
     pub fn bad_faces(&self, solid: usize) -> &[usize] {
-        &self.bad_faces.get_or_init(|| {
-            self.solids
-                .iter()
-                .map(|s| {
-                    let mut bad: Vec<usize> = s
-                        .faces
-                        .iter()
-                        .copied()
-                        .filter(|&f| self.face_loops_faulted(f))
-                        .collect();
-                    bad.sort_unstable();
-                    bad.dedup();
-                    bad
-                })
-                .collect()
-        })[solid]
+        self.bad_faces
+            .get_or_init(|| (0..self.solids.len()).map(|_| OnceLock::new()).collect())[solid]
+            .get_or_init(|| {
+                let f = |&i: &usize| self.face_loops_faulted(i);
+                let mut bad: Vec<_> = self.solids[solid].faces.iter().copied().filter(f).collect();
+                bad.sort_unstable();
+                bad.dedup();
+                bad
+            })
     }
 
     /// Valid as `BRepCheck_Analyzer::IsValid` reads it, as far as the kernel checks: the
@@ -2193,5 +2227,46 @@ fn same_pcurve(a: &Pcurve, b: &Pcurve) -> bool {
             a == b && ad == bd
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Frame;
+
+    #[test]
+    fn face_edges_keeps_first_seen_order_across_plain_bitset_and_wide_spans() {
+        let line = Curve::Line {
+            origin: [0.0; 3],
+            dir: [1.0, 0.0, 0.0],
+        };
+        let pts = vec![[0.0; 3], [1.0, 0.0, 0.0]];
+        let edges: Vec<_> = (0..4110)
+            .map(|i| Edge::new(line.clone(), pts[0], pts[1], (i, i + 1), true, pts.clone()))
+            .collect();
+        let plane = Surface::Plane {
+            frame: Frame::new([0.0; 3], AXES[0], AXES[1], AXES[2]),
+        };
+        for uses in [
+            vec![5, 2, 5, 1, 0],
+            (0..40).rev().chain([25, 0, 39]).collect(),
+            (4080..4105).rev().collect(),
+            (4080..4105).rev().chain([0, 4090, 0, 5]).collect(),
+        ] {
+            let mut expected = Vec::new();
+            for &e in &uses {
+                if !expected.contains(&e) {
+                    expected.push(e);
+                }
+            }
+            let lp = Loop::new(uses.into_iter().map(|e| (e, true)).collect());
+            let part = Part::new(
+                vec![Face::new(plane.clone(), vec![lp])],
+                edges.clone(),
+                Vec::new(),
+            );
+            assert_eq!(part.face_edges(0), expected);
+        }
     }
 }

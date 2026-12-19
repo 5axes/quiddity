@@ -89,6 +89,25 @@ impl BodyAdapter {
         validate_occurrence(&occurrence, &self.issuer)?;
         Ok(occurrence)
     }
+
+    /// Build an occurrence and record *nodes* in *seen*, skipping *probe* on a valid duplicate.
+    fn accept(
+        &mut self,
+        seen: &mut BTreeSet<Vec<usize>>,
+        nodes: &[usize],
+        (solid, frame, span, section): (usize, LocalFrame, (f64, f64), PlanarSection),
+        probe: impl FnOnce(&PlanarSection) -> bool,
+    ) -> Result<Option<SectionOccurrence>, SectionError> {
+        if seen.contains(nodes) {
+            let err = self.occurrence(solid, frame, span, section.clone()).err();
+            return err.filter(|_| probe(&section)).map_or(Ok(None), Err);
+        }
+        if !probe(&section) {
+            return Ok(None);
+        }
+        seen.insert(nodes.to_vec());
+        self.occurrence(solid, frame, span, section).map(Some)
+    }
 }
 
 fn dot(a: V3, b: V3) -> f64 {
@@ -164,6 +183,18 @@ pub(crate) fn pair_line(
         }
     }
     Some([u, v, segments[0][0], segments[segments.len() - 1][1]])
+}
+
+fn spans_interval(pts: &[V3], run: V3, t0: f64, t1: f64) -> bool {
+    let (mut lo, mut hi, mut n) = (0.0f64, 0.0f64, 0usize);
+    pts.iter().all(|&p| {
+        #[cfg(test)]
+        tests::INTERVAL_DOTS.set(tests::INTERVAL_DOTS.get() + 1);
+        let s = dot(p, run);
+        (lo, hi, n) = ([s, lo.min(s)][n], [s, hi.max(s)][n], 1);
+        !(lo < t0 && t0 - lo > INTERVAL_TOL || hi > t1 && hi - t1 > INTERVAL_TOL)
+    }) && n > 0
+        && !((lo - t0).abs() > INTERVAL_TOL || (hi - t1).abs() > INTERVAL_TOL)
 }
 
 /// The face's vertices' extent along *run* (`_face_interval`).
@@ -597,8 +628,12 @@ fn observed_planar_ring_ends(
     owner: usize,
 ) -> bool {
     for (at, sign) in [(interval.0, -1.0), (interval.1, 1.0)] {
+        let mut end_ok = std::collections::HashMap::new();
         for &wall in walls {
             let found = part.neighbours(wall).into_iter().any(|neighbour| {
+                if let Some(&ok) = end_ok.get(&neighbour) {
+                    return ok;
+                }
                 if !is_planar(part, neighbour) {
                     return false;
                 }
@@ -610,9 +645,11 @@ fn observed_planar_ring_ends(
                 }
                 let mut members = walls.to_vec();
                 members.push(neighbour);
-                face_interval(part, neighbour, run).is_some_and(|(lo, hi)| {
+                let ok = face_interval(part, neighbour, run).is_some_and(|(lo, hi)| {
                     (lo - at).abs() <= INTERVAL_TOL && (hi - at).abs() <= INTERVAL_TOL
-                }) && common_valid_solid(part, &members) == Some(owner)
+                }) && common_valid_solid(part, &members) == Some(owner);
+                end_ok.insert(neighbour, ok);
+                ok
             });
             if !found {
                 return false;
@@ -681,6 +718,7 @@ fn centred(
 fn treated_entry_proposals(
     ctx: &Context<'_>,
     bodies: &mut BodyAdapter,
+    seen: &mut BTreeSet<Vec<usize>>,
 ) -> Result<Vec<SectionRingProposal>, SectionError> {
     let part = ctx.part;
     let mut proposals = Vec::new();
@@ -747,13 +785,15 @@ fn treated_entry_proposals(
             let Some(solid) = common_valid_solid(part, &members) else {
                 continue;
             };
-            if !void_and_open(ctx, solid, &frame, interval, &section) {
+            let nodes: Vec<usize> = mouth.seed.iter().copied().collect();
+            let spec = (solid, frame, interval, section);
+            let check = |s: &PlanarSection| void_and_open(ctx, solid, &frame, interval, s);
+            let Some(occurrence) = bodies.accept(seen, &nodes, spec, check)? else {
                 continue;
-            }
-            let occurrence = bodies.occurrence(solid, frame, interval, section)?;
+            };
             proposals.push(SectionRingProposal {
                 occurrence,
-                nodes: mouth.seed.iter().copied().collect(),
+                nodes,
                 solid,
                 constituent: mouth.seed.union(&proof.treatments).copied().collect(),
                 low_gradient: [0.0, 0.0],
@@ -767,6 +807,7 @@ fn treated_entry_proposals(
 fn enclosure_proposals(
     ctx: &Context<'_>,
     bodies: &mut BodyAdapter,
+    seen: &mut BTreeSet<Vec<usize>>,
 ) -> Result<Vec<SectionRingProposal>, SectionError> {
     let part = ctx.part;
     let mut proposals = Vec::new();
@@ -818,12 +859,14 @@ fn enclosure_proposals(
             } else {
                 (a, b)
             };
-            if high.0 - low.0 <= COORD_FLOOR
-                || !void_and_planar_open(ctx, solid, &frame, low, high, &section)
-            {
+            if high.0 - low.0 <= COORD_FLOOR {
                 continue;
             }
-            let occurrence = bodies.occurrence(solid, frame, (low.0, high.0), section)?;
+            let spec = (solid, frame, (low.0, high.0), section);
+            let check = |s: &PlanarSection| void_and_planar_open(ctx, solid, &frame, low, high, s);
+            let Some(occurrence) = bodies.accept(seen, &defining, spec, check)? else {
+                continue;
+            };
             proposals.push(SectionRingProposal {
                 occurrence,
                 nodes: defining,
@@ -850,12 +893,14 @@ fn enclosure_proposals(
             dot(first_vertex(part, &second.wire), frame.run),
         );
         let interval = (a.min(b), a.max(b));
-        if interval.1 - interval.0 <= COORD_FLOOR
-            || !void_and_open(ctx, solid, &frame, interval, &section)
-        {
+        if interval.1 - interval.0 <= COORD_FLOOR {
             continue;
         }
-        let occurrence = bodies.occurrence(solid, frame, interval, section)?;
+        let spec = (solid, frame, interval, section);
+        let check = |s: &PlanarSection| void_and_open(ctx, solid, &frame, interval, s);
+        let Some(occurrence) = bodies.accept(seen, &defining, spec, check)? else {
+            continue;
+        };
         proposals.push(SectionRingProposal {
             occurrence,
             nodes: defining,
@@ -906,6 +951,7 @@ pub fn section_ring_proposals(ctx: &Context<'_>) -> Result<Vec<SectionRingPropos
         .collect();
     // Junction directions, bucketed by their rounding for presentation only.
     let mut direction_pairs: Vec<(V3, Vec<Junction>)> = Vec::new();
+    let mut key_at = std::collections::HashMap::<[u64; 3], usize>::new();
     let mut inspected: BTreeSet<(usize, usize)> = BTreeSet::new();
     for &left in &planar {
         for right in part.neighbours(left) {
@@ -916,18 +962,22 @@ pub fn section_ring_proposals(ctx: &Context<'_>) -> Result<Vec<SectionRingPropos
             for edge in part.shared_edges(left, right) {
                 if let Some(run) = canonical_run(part, edge) {
                     let key = run.map(|c| py::without_negative_zero(py::round_to(c, 9)));
-                    match direction_pairs.iter_mut().find(|(k, _)| *k == key) {
-                        Some((_, items)) => items.push((left, right, run)),
-                        None => direction_pairs.push((key, vec![(left, right, run)])),
-                    }
+                    let i = *key_at.entry(key.map(f64::to_bits)).or_insert_with(|| {
+                        direction_pairs.push((key, Vec::new()));
+                        direction_pairs.len() - 1
+                    });
+                    direction_pairs[i].1.push((left, right, run));
                 }
             }
         }
     }
-    let discovered: Vec<Junction> = direction_pairs
-        .iter()
-        .flat_map(|(_, items)| items.iter().copied())
-        .collect();
+    let cell = |v: V3| (500.0 * (v[0].abs() + 0.62 * v[1].abs() + 0.38 * v[2].abs())).floor() as i32;
+    let mut grid: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+    for (i, &(k, _)) in direction_pairs.iter().enumerate() {
+        grid.entry(cell(k)).or_default().push(i);
+    }
+    let verts = vec![std::cell::OnceCell::new(); part.faces.len()];
+    let fv = |f: usize| verts[f].get_or_init(|| face_vertices(part, f)).as_slice();
     let mut keys: Vec<usize> = (0..direction_pairs.len()).collect();
     keys.sort_by(|&a, &b| py::tuple_order(&direction_pairs[a].0, &direction_pairs[b].0));
 
@@ -936,48 +986,38 @@ pub fn section_ring_proposals(ctx: &Context<'_>) -> Result<Vec<SectionRingPropos
     for key in keys {
         let run = min_run(direction_pairs[key].1.iter().map(|item| item.2)).expect("bucketed");
         let base = LocalFrame::canonical(run, [0.0; 3])?;
-        let candidates: Vec<(usize, usize)> = discovered
-            .iter()
-            .filter(|c| parallel(c.2, base.run))
-            .map(|c| (c.0, c.1))
-            .collect();
+        let c = cell(base.run);
+        let (mut buckets, mut candidates) = (Vec::new(), Vec::new());
+        for v in (c - 1..=c + 1).filter_map(|k| grid.get(&k)) {
+            buckets.extend_from_slice(v);
+        }
+        buckets.sort_unstable();
+        for &(l, r, v) in buckets.into_iter().flat_map(|b| &direction_pairs[b].1) {
+            #[cfg(test)]
+            tests::PARALLEL_TESTS.set(tests::PARALLEL_TESTS.get() + 1);
+            candidates.extend(parallel(v, base.run).then_some((l, r)));
+        }
         let walls: BTreeSet<usize> = candidates
             .iter()
             .flat_map(|&(l, r)| [l, r])
             .filter(|&n| normal(part, n).is_some_and(|m| dot(m, base.run).abs() <= DIRECTION_TOL))
             .collect();
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        for &(l, r) in &candidates {
-            if !pairs
-                .iter()
-                .any(|&(a, b)| (a, b) == (l, r) || (a, b) == (r, l))
-            {
-                pairs.push((l, r));
-            }
-        }
+        let mut seen_pairs = std::collections::HashSet::new();
         let mut pair_lines: BTreeMap<(usize, usize), [f64; 4]> = BTreeMap::new();
         let mut adjacency: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for (left, right) in pairs {
-            if !walls.contains(&left) || !walls.contains(&right) {
+        for &(left, right) in &candidates {
+            let key = (left.min(right), left.max(right));
+            if !seen_pairs.insert(key) || !walls.contains(&left) || !walls.contains(&right) {
                 continue;
             }
             let Some(line) = pair_line(part, left, right, &base) else {
                 continue;
             };
-            let (Some(ls), Some(rs)) = (
-                face_interval(part, left, base.run),
-                face_interval(part, right, base.run),
-            ) else {
-                continue;
-            };
-            if [ls.0, ls.1, rs.0, rs.1]
-                .iter()
-                .zip([line[2], line[3], line[2], line[3]])
-                .any(|(actual, expected)| (actual - expected).abs() > INTERVAL_TOL)
-            {
+            let ab = if fv(left).len() <= fv(right).len() { [left, right] } else { [right, left] };
+            if !ab.into_iter().all(|f| spans_interval(fv(f), base.run, line[2], line[3])) {
                 continue;
             }
-            pair_lines.insert((left.min(right), left.max(right)), line);
+            pair_lines.insert(key, line);
             adjacency.entry(left).or_default().insert(right);
             adjacency.entry(right).or_default().insert(left);
         }
@@ -1025,10 +1065,10 @@ pub fn section_ring_proposals(ctx: &Context<'_>) -> Result<Vec<SectionRingPropos
             else {
                 continue;
             };
-            if !observed_planar_ring_ends(part, &order, base.run, (low, high), solid) {
+            if !walls_face_inward(part, &order, &lines, &base) {
                 continue;
             }
-            if !walls_face_inward(part, &order, &lines, &base) {
+            if !observed_planar_ring_ends(part, &order, base.run, (low, high), solid) {
                 continue;
             }
             if !void_and_open(ctx, solid, &frame, (low, high), &section) {
@@ -1046,15 +1086,8 @@ pub fn section_ring_proposals(ctx: &Context<'_>) -> Result<Vec<SectionRingPropos
             });
         }
     }
-    let mut more = enclosure_proposals(ctx, &mut bodies)?;
-    more.extend(treated_entry_proposals(ctx, &mut bodies)?);
-    for proposal in more {
-        let mut identity = proposal.nodes.clone();
-        identity.sort_unstable();
-        if seen.insert(identity) {
-            proposals.push(proposal);
-        }
-    }
+    proposals.extend(enclosure_proposals(ctx, &mut bodies, &mut seen)?);
+    proposals.extend(treated_entry_proposals(ctx, &mut bodies, &mut seen)?);
     let key = |p: &SectionRingProposal| {
         let o = &p.occurrence;
         let (lo, hi) = o.run_interval();
@@ -1066,4 +1099,112 @@ pub fn section_ring_proposals(ctx: &Context<'_>) -> Result<Vec<SectionRingPropos
     proposals.sort_by(|a, b| py::tuple_order(&key(a), &key(b)));
     Ok(proposals)
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::features::section_recess_geometry::tests::polygon_prism;
+    use crate::kernel::brep::Loop;
+
+    thread_local! {
+        pub(super) static PARALLEL_TESTS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static INTERVAL_DOTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn polygon_passages_prune_junctions_and_keep_edge_and_vertex_orders() {
+        let prism = polygon_prism(63, 30.0, 10.0);
+        PARALLEL_TESTS.set(0);
+        INTERVAL_DOTS.set(0);
+        assert!(
+            section_ring_proposals(&Context::new(&prism))
+                .unwrap()
+                .is_empty()
+        );
+        let (par, dots) = (PARALLEL_TESTS.get(), INTERVAL_DOTS.get());
+        assert!(par <= 600 && dots <= 1500, "parallel={par}, dots={dots}");
+        let tri = polygon_prism(3, 10.0, 4.0);
+        let walls: Vec<_> = (0..5)
+            .filter(|&f| normal(&tri, f).unwrap()[2] == 0.0)
+            .collect();
+        assert!(observed_planar_ring_ends(
+            &tri,
+            &walls,
+            [0.0, 0.0, 1.0],
+            (0.0, 4.0),
+            0
+        ));
+        assert!(!observed_planar_ring_ends(
+            &tri,
+            &walls,
+            [0.0, 0.0, 1.0],
+            (f64::NAN, 4.0),
+            0
+        ));
+
+        // Seam edges, cross-loop duplicates and shared vertex ids keep exact first-seen order.
+        let mut awkward = polygon_prism(5, 10.0, 4.0);
+        awkward.faces[0].loops = vec![
+            Loop::new(vec![(3, true), (1, false), (3, false), (0, true)]),
+            Loop::new(vec![(1, true), (4, true), (2, false), (0, false)]),
+        ];
+        let mut naive_edges = Vec::new();
+        for lp in &awkward.faces[0].loops {
+            for &(e, _) in &lp.edges {
+                if !naive_edges.contains(&e) {
+                    naive_edges.push(e);
+                }
+            }
+        }
+        assert_eq!(awkward.face_edges(0), naive_edges);
+        let (mut seen_v, mut naive_verts) = (Vec::new(), Vec::new());
+        for &e in &naive_edges {
+            let ed = &awkward.edges[e];
+            for (v, p) in [(ed.vertices.0, ed.start), (ed.vertices.1, ed.end)] {
+                if !seen_v.contains(&v) {
+                    seen_v.push(v);
+                    naive_verts.push(p);
+                }
+            }
+        }
+        assert_eq!(face_vertices(&awkward, 0), naive_verts);
+    }
+
+    #[test]
+    fn duplicate_enclosure_ring_skips_second_void_probe_when_turned() {
+        use crate::kernel::{brep::*, geom::*, sweep::extrude_face};
+        let rings = [
+            [[20.0, 0.0, 0.0], [-10.0, 17.0, 0.0], [-10.0, -17.0, 0.0]],
+            [[5.0, 0.0, 0.0], [-2.5, -4.0, 0.0], [-2.5, 4.0, 0.0]],
+        ];
+        let edge = |m: usize| {
+            let (k, i) = (m / 3, m % 3);
+            let (a, b) = (rings[k][i], rings[k][(i + 1) % 3]);
+            let (dir, v) = (unit(sub(b, a)).unwrap(), (m, 3 * k + (i + 1) % 3));
+            Edge::new(Curve::Line { origin: a, dir }, a, b, v, true, vec![a, b])
+        };
+        let ax = Frame::new([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let lp = |a: usize| Loop::new((a..a + 3).map(|i| (i, true)).collect());
+        let face = Face::new(Surface::Plane { frame: ax }, vec![lp(0), lp(3)]);
+        let sheet = Part::new(vec![face], (0..6).map(edge).collect(), Vec::new());
+        let prism = extrude_face(&sheet, 0, [0.0; 3], [0.0, 0.0, 10.0]).unwrap();
+        let (s, c) = 17.0_f64.to_radians().sin_cos();
+        let rot = [[1.0, 0.0, 0.0, 0.0], [0.0, c, -s, 0.0], [0.0, s, c, 0.0]];
+        let turned = prism.transformed(&rot).unwrap();
+        let ctx = Context::new(&turned);
+        VOID_PROBES.with(|n| n.set(0));
+        let got = section_ring_proposals(&ctx).unwrap();
+        assert_eq!((got.len(), VOID_PROBES.with(Cell::get)), (1, 1));
+        assert_eq!(ctx.material_limits.lock().unwrap().len(), 3);
+        let p = &got[0];
+        let mut walls = p.nodes.clone();
+        walls.sort_unstable();
+        assert_eq!(walls, [5, 6, 7]);
+        assert!(p.solid == 0 && p.constituent.is_empty());
+        let (lo, hi) = p.occurrence.run_interval();
+        assert!((hi - lo - 10.0).abs() < 1e-12 && p.occurrence.section().boundary().len() == 3);
+    }
 }

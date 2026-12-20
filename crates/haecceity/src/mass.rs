@@ -295,6 +295,38 @@ fn split_tolerance(area: f64) -> f64 {
     (1e-11 * area).max(round_off)
 }
 
+/// The translated retry can also refine small inner discrepancies if
+/// their sum exceeded the face allowance on the first pass.
+enum Projection<'a> {
+    Stock(&'a std::cell::Cell<bool>),
+    Recentred {
+        origin: V3,
+        swapped: bool,
+        refine: bool,
+    },
+}
+
+impl Projection<'_> {
+    fn resolved(&self, error: f64, area: f64) -> bool {
+        let resolved = error <= split_tolerance(area);
+        if !resolved && let Self::Stock(failed) = self {
+            failed.set(true);
+        }
+        resolved
+    }
+
+    fn refinement_weight(&self, weight: f64) -> f64 {
+        // Normally a single panel must cost 1% of the absolute face floor
+        // to justify another split. Near a fold tens of thousands of small
+        // discrepancies can add up. Allow for 100,000 such contributions
+        // on retry. Only the split trigger changes, never the error charge.
+        match self {
+            Self::Recentred { refine: true, .. } => weight * 1000.,
+            _ => weight,
+        }
+    }
+}
+
 /// [`integrate`] over a spline's knot spans. The Legendre tail of component `index` asks
 /// for refinement on steep patches (#601), but a small tail need not mean convergence
 /// (#769). Check the area and its first two moments about the panel centre on fresh nodes
@@ -314,7 +346,7 @@ fn integrate_resolved<const N: usize>(
     cuts: &[f64],
     f: impl Fn(f64) -> Option<([f64; N], V3, f64)>,
     index: usize,
-    outer_weight: f64,
+    refinement_weight: f64,
     rational_degree: Option<usize>,
 ) -> Option<([f64; N], f64)> {
     let index = index.min(N - 1);
@@ -372,7 +404,7 @@ fn integrate_resolved<const N: usize>(
         if can_split
             && depth < MAX_CHECK_DEPTH
             && difference > 1e-9 * sum[index].abs()
-            && difference * outer_weight > geom::COORD_FLOOR.powi(2) * 0.01
+            && difference * refinement_weight > geom::COORD_FLOOR.powi(2) * 0.01
             && extra_splits < MAX_CHECK_SPLITS
         {
             extra_splits += 1;
@@ -1906,7 +1938,9 @@ impl Part {
     /// (#619, `sense_contradicts_edges`), whatever its volume.
     /// A solid that declares voids (`BREP_WITH_VOIDS`) is refused when its volume cannot be
     /// honoured (#607):
-    /// - a declared void shell does not measure negative by more than 1e-6·A^{3/2}, A its area
+    /// - shared edges between declared shells do not resolve into an unambiguous
+    ///   outer shell and cavity (see `volume_shells`);
+    /// - a void shell does not measure negative by more than 1e-6·A^{3/2}, A its area
     ///   (about 1e-5 of the volume of a sphere of that area): a `wrongly_oriented_void` the
     ///   import could not prove and repair, or a void of mixed face senses, whose signed volume
     ///   means nothing;
@@ -1973,47 +2007,103 @@ impl Part {
         if round_off > 0.0 && round_off * area > 1e-9 * volume.abs() {
             return true;
         }
-        let voids = self.declared_void_faces(solid);
-        if voids.is_empty() {
+        if self.declared_void_shells(solid) == 0 {
             return false;
         }
+        let Some((outer, voids)) = self.volume_shells(solid) else {
+            return true;
+        };
         let tolerance = |area: f64| 1e-6 * area.powf(1.5);
-        let mut sum = match self.shell_mass(self.declared_outer_faces(solid)) {
+        let mut sum = match self.shell_mass(&outer) {
             Some((v, _)) => v,
             None => return true,
         };
-        for faces in voids {
+        for faces in &voids {
             match self.shell_mass(faces) {
                 Some((v, a)) if v < -tolerance(a) => sum += v,
                 _ => return true,
             }
         }
-        !(volume >= 0.0 && (volume - sum).abs() <= tolerance(area)) || self.void_misplaced(solid)
+        !(volume >= 0.0 && (volume - sum).abs() <= tolerance(area))
+            || self.void_misplaced(&outer, &voids)
+    }
+
+    /// Some writers list patches closing holes in the outer shell among the
+    /// void faces (#786). Only regroup when shared edge identities force it:
+    /// one declared void, two connected shells, every edge paired oppositely,
+    /// and all declared outer faces in the same component. The signed volume
+    /// and placement checks then use these same two shells.
+    fn volume_shells(&self, solid: usize) -> Option<(Vec<usize>, Vec<Vec<usize>>)> {
+        let outer = self.declared_outer_faces(solid);
+        let voids = self.declared_void_faces(solid);
+        let outside: std::collections::HashSet<_> = outer.iter().copied().collect();
+        let shared = voids
+            .iter()
+            .flat_map(|v| v.iter())
+            .any(|&f| self.neighbours(f).iter().any(|n| outside.contains(n)));
+        if !shared {
+            return Some((
+                outer.to_vec(),
+                voids.into_iter().map(<[_]>::to_vec).collect(),
+            ));
+        }
+        if voids.len() != 1 || !self.solid_is_valid(solid) || self.shell_count(solid) != 2 {
+            return None;
+        }
+        let faces = &self.solids[solid].faces;
+        let mut uses = std::collections::HashSet::new();
+        for &f in faces {
+            for &(e, forward) in self.faces[f].loops.iter().flat_map(|lp| &lp.edges) {
+                if !uses.insert((e, forward)) {
+                    return None;
+                }
+            }
+        }
+        let mut stack = vec![*outer.first()?];
+        let mut connected = std::collections::HashSet::new();
+        while let Some(f) = stack.pop() {
+            if connected.insert(f) {
+                stack.extend(
+                    self.neighbours(f)
+                        .into_iter()
+                        .filter(|&n| self.faces[n].solid == Some(solid)),
+                );
+            }
+        }
+        if !outside.is_subset(&connected) {
+            return None;
+        }
+        let (outer, inner) = faces.iter().copied().partition(|f| connected.contains(f));
+        Some((outer, vec![inner]))
     }
 
     /// Whether a declared void of solid *solid* is not inside its outer shell (ISO 10303-42
     /// `wrongly_placed_void` or `intersecting_shells_in_solid`, #609): ray parity against the
-    /// outer shell's faces finds a point of a void face outside it. The points are the void's
+    /// outer shell's faces finds a point of a void face outside it. Also true if shared
+    /// edges leave the shell assignment ambiguous. The points are the void's
     /// vertices, edge samples and a [`PLACEMENT_GRID`]² grid over each face's parameter domain
     /// (points on the face only), so a crossing narrower than that sampling is not seen. Only a
     /// clean `Out` counts: a point on the outer shell, within the classifier's on-tolerance, or
     /// one the rays cannot settle decides nothing, so a void touching its solid's wall, or
     /// within 1e-6 of it, keeps its volume.
     pub fn solid_void_misplaced(&self, solid: usize) -> bool {
-        self.void_misplaced(solid)
+        self.declared_void_shells(solid) != 0
+            && self
+                .volume_shells(solid)
+                .is_none_or(|(outer, voids)| self.void_misplaced(&outer, &voids))
     }
 
     /// The check behind [`Self::solid_void_misplaced`] (cached per void face).
-    fn void_misplaced(&self, solid: usize) -> bool {
+    fn void_misplaced(&self, outer: &[usize], voids: &[Vec<usize>]) -> bool {
         use crate::classify::{Classifier, State};
         let around = std::cell::OnceCell::new();
-        self.declared_void_faces(solid)
-            .into_iter()
+        voids
+            .iter()
+            // All cavities are tested against the same complete outer shell.
             .flatten()
             .any(|&face| {
                 *self.cache[face].outside_outer.get_or_init(|| {
                     let (around, directions) = around.get_or_init(|| {
-                        let outer = self.declared_outer_faces(solid);
                         // The axes and each outer plane's normal: a void face's extremes along
                         // them are where it would first pass a wall.
                         let mut directions: Vec<V3> =
@@ -2033,7 +2123,7 @@ impl Part {
                     // a cylinder's or cone's axis, a sphere's centre, a torus's core circle.
                     let centre = self.face_bounds(face).centre();
                     let mut directions = directions.clone();
-                    for &o in self.declared_outer_faces(solid) {
+                    for &o in outer {
                         let d = match &self.faces[o].surface {
                             Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
                                 let d = geom::sub(centre, frame.origin);
@@ -2063,7 +2153,7 @@ impl Part {
                     // The boxes the classifier prunes by (none known: no room).
                     let boxes = self.ray_face_boxes.get();
                     let clearance = |p: V3| {
-                        self.declared_outer_faces(solid)
+                        outer
                             .iter()
                             .map(|&o| {
                                 boxes.map_or(0.0, |b| clearance(&self.faces[o].surface, &b[o], p))
@@ -2074,7 +2164,8 @@ impl Part {
                     let mut edges = self.face_edges(face);
                     edges.sort_unstable();
                     edges.dedup();
-                    let grid = self.domain(face).map(|domain| {
+                    let domain = self.classification_domain(face);
+                    let grid = domain.map(|domain| {
                         let ((u0, u1), (v0, v1)) = (domain.u_range(), domain.v_range());
                         let at = |i: usize| (i as f64 + 0.5) / PLACEMENT_GRID as f64;
                         (0..PLACEMENT_GRID * PLACEMENT_GRID).filter_map(move |k| {
@@ -2095,7 +2186,7 @@ impl Part {
                                 .flat_map(|&e| self.edges[e].samples.iter().copied()),
                         )
                         .chain(grid.into_iter().flatten())
-                        .chain(self.face_extreme_points(face, directions));
+                        .chain(self.face_extreme_points(face, directions, domain));
                     // A point nearer a point inside than any outer face's surface (or box) is
                     // inside, as is one joined to it by a segment that cleanly crosses no outer
                     // face; only the others are classified.
@@ -2524,8 +2615,15 @@ impl Part {
                 self.cache[face].refuse_trial(key);
             }
         }
-        let stock =
-            self.integrate_boundary_in((face, boundary, local_surface), &f, rule, observed, None);
+        let split_failed = std::cell::Cell::new(false);
+        let stock = self.integrate_boundary_from(
+            (face, boundary, local_surface),
+            Projection::Stock(&split_failed),
+            &f,
+            rule,
+            observed,
+            None,
+        );
         if stock.is_some() || boundary.is_some() || local_surface.is_some() {
             return stock;
         }
@@ -2551,11 +2649,21 @@ impl Part {
         }
         let origin = self.face_mass_origin(face)?;
         let round_off = geom::norm(origin) * f64::EPSILON;
+        // Beside a fold, the projected edge can have a poorly determined dv even
+        // after translation. On a ruled face we can integrate along the ruling
+        // and weight by -du instead. Unlike the cheaper trial, this uses the
+        // full inner refinement and charges its split errors to the face (#769).
+        let retry = |swapped| Projection::Recentred {
+            origin,
+            swapped,
+            refine: split_failed.get(),
+        };
+        let mut swapped = self.retry_along_ruling(face);
         if computing_mass {
-            let mass = self
-                .integrate_boundary_from(
+            let integrate = |swapped| {
+                self.integrate_boundary_from(
                     (face, None, None),
-                    Some(origin),
+                    retry(swapped),
                     mass_density,
                     IntegralRule {
                         components: Components::Prefix(5),
@@ -2564,21 +2672,48 @@ impl Part {
                     &mut None,
                     None,
                 )
-                .and_then(valid_mass)?;
+            };
+            let mass = integrate(swapped).and_then(valid_mass).or_else(|| {
+                if !swapped {
+                    return None;
+                }
+                swapped = false;
+                integrate(false).and_then(valid_mass)
+            })?;
             let perimeter = self.edge_perimeter(face);
             if !perimeter.is_finite() || round_off * perimeter > 1e-9 * mass[0] {
                 return None;
             }
+            // For a standalone mass query this is already the requested
+            // integral. Only the shared moment query needs the extra fields.
+            if N == 5 && rule.observe_mass.is_none() {
+                let _ = self.cache[face].recentred.set(round_off);
+                return Some(std::array::from_fn(|k| mass[k]));
+            }
         }
         let mut retried = None;
-        let result = self.integrate_boundary_from(
-            (face, None, None),
-            Some(origin),
-            f,
-            rule,
-            &mut retried,
-            None,
-        );
+        let trial = if swapped && !computing_mass {
+            self.integrate_boundary_from(
+                (face, None, None),
+                retry(true),
+                &f,
+                rule,
+                &mut retried,
+                None,
+            )
+        } else {
+            None
+        };
+        let result = trial.or_else(|| {
+            self.integrate_boundary_from(
+                (face, None, None),
+                retry(swapped && computing_mass),
+                f,
+                rule,
+                &mut retried,
+                None,
+            )
+        });
         let rescued = matches!(retried, Some(FaceMass { terms: Some(_), .. }));
         if retried.is_some() {
             *observed = retried;
@@ -2587,6 +2722,45 @@ impl Part {
             let _ = self.cache[face].recentred.set(round_off);
         }
         result
+    }
+
+    /// An open patch with one loop reaching a nearly singular corner.
+    /// Only change primitives where the original integral extends across
+    /// the patch, amplifying errors in the projected velocity.
+    /// Compare partials over the whole parameter ranges so reparameterising
+    /// either axis leaves the choice unchanged. This selects a trial only.
+    fn retry_along_ruling(&self, face: usize) -> bool {
+        let fc = &self.faces[face];
+        let Surface::Freeform { surface: s, .. } = &fc.surface else {
+            return false;
+        };
+        if fc.loops.len() != 1
+            || s.degree_v != 1
+            || !s
+                .weights
+                .iter()
+                .all(|row| row.len() == 2 && row[0] == row[1])
+            || clustered_linear(s.degree_u, &s.knots_u)
+            || self.face_closed_spans(face) != (f64::INFINITY, f64::INFINITY)
+            || self.face_collapsed_sides(face) != (None, None)
+        {
+            return false;
+        }
+        let (u0, u1, v0, v1) = s.domain();
+        self.uv_loops(face).is_some_and(|loops| {
+            let points = &loops[0].points;
+            points.iter().any(|&(u, v)| {
+                if (u - points[0].0).abs() < (1. - 1e-4) * (u1 - u0)
+                    || (v - v0).min(v1 - v) > 0.01 * (v1 - v0)
+                {
+                    return false;
+                }
+                let (_, su, sv) = s.value_and_partials(u, v);
+                let a = geom::scale(su, u1 - u0);
+                let b = geom::scale(sv, v1 - v0);
+                geom::norm(geom::cross(a, b)) <= 1e-5 * geom::dot(a, a).max(geom::dot(b, b))
+            })
+        })
     }
 
     /// The length of the face's edges (a seam counted at each use), each as eight chords.
@@ -2667,15 +2841,23 @@ impl Part {
         observed: &mut Option<FaceMass>,
         cheaper: Option<(&std::cell::Cell<bool>, usize)>,
     ) -> Option<[f64; N]> {
-        self.integrate_boundary_from(spec, None, f, rule, observed, cheaper)
+        self.integrate_boundary_from(
+            spec,
+            Projection::Stock(&std::cell::Cell::new(false)),
+            f,
+            rule,
+            observed,
+            cheaper,
+        )
     }
 
     /// [`Self::integrate_boundary_in`], inverting the projected edges' points against the
-    /// carrier and edges translated to `recentre` where given ([`Self::integrate_boundary`]).
+    /// carrier and edges translated to the given origin. The flag requests
+    /// the other primitive on a ruled face ([`Self::integrate_boundary`]).
     fn integrate_boundary_from<const N: usize>(
         &self,
         (face, boundary, local_surface): (usize, Option<&DeclaredBoundary>, Option<&Surface>),
-        recentre: Option<V3>,
+        projection: Projection<'_>,
         f: impl Fn(V3, V3, V3) -> [f64; N],
         rule: IntegralRule,
         observed: &mut Option<FaceMass>,
@@ -2742,6 +2924,24 @@ impl Part {
                 };
                 return travel.abs() > span / 2.;
             }
+            // On an open spline the two ends of a loop can be far
+            // apart in u only because the shared vertex is a whole
+            // collapsed side. Closing along it adds no dv. In particular
+            // two meridians through both poles enclose a finite strip,
+            // not a turn about either pole.
+            if along_u
+                && !spans.1.is_finite()
+                && let [Some(lo), Some(hi)] = ends.1
+                && let (Some(a), Some(b)) = (lp.points.first(), lp.points.last())
+                && [lo, hi]
+                    .iter()
+                    .any(|&v| (a.1 - v).abs() <= 1e-9 && (b.1 - v).abs() <= 1e-9)
+                && [lo, hi]
+                    .iter()
+                    .all(|&v| lp.points.iter().any(|p| (p.1 - v).abs() <= 1e-9))
+            {
+                return false;
+            }
             lp.points
                 .first()
                 .zip(lp.points.last())
@@ -2768,6 +2968,15 @@ impl Part {
         if cheaper.is_some() && uv.iter().any(|lp| winds_round(lp, spans.0)) {
             return None;
         }
+        let (recentre, swapped) = match projection {
+            Projection::Stock(_) => (None, false),
+            Projection::Recentred {
+                origin, swapped, ..
+            } => (Some(origin), swapped),
+        };
+        if swapped && along_v {
+            return None;
+        }
         let evaluation_surface = local_surface.unwrap_or(surface);
         // A complete exterior loop can be integrated independently. Keep the
         // original boundary walk, reference and orientation checks for holes.
@@ -2785,6 +2994,10 @@ impl Part {
         } else {
             None
         };
+        // Changing the primitive does not change the loop's winding or
+        // the swept area used to read its direction.
+        let winding_u = along_v;
+        let along_v = along_v || swapped;
         let evaluator = match evaluation_surface {
             Surface::Freeform { surface, .. } => Some(std::cell::RefCell::new(
                 crate::nurbs::SurfaceEvaluation::for_integral(
@@ -2804,11 +3017,18 @@ impl Part {
             .as_ref()
             .map(|s| RefCell::new(crate::nurbs::SurfaceEvaluation::new(s)));
         type Evaluator<'a> = Option<RefCell<crate::nurbs::SurfaceEvaluation<'a>>>;
+        // On an open patch there is no need to recover the domain and
+        // check for wrapping at every inner Gauss node.
+        let wrap = spans.0.is_finite() || spans.1.is_finite();
         let evaluate = |u: f64, v: f64, active: &Evaluator<'_>| {
             #[cfg(test)]
             INTEGRAND_EVALUATIONS.with(|n| n.set(n.get() + 1));
             spend_work()?;
-            let (u, v) = wrap_closed(surface, spans, (u, v));
+            let (u, v) = if wrap {
+                wrap_closed(surface, spans, (u, v))
+            } else {
+                (u, v)
+            };
             let ((p, su, sv), denominator) = match active {
                 Some(evaluator) => evaluator.borrow_mut().weighted_partials(u, v),
                 None => (point_and_partials(evaluation_surface, u, v), 1.),
@@ -2909,6 +3129,9 @@ impl Part {
         // along it adds nothing (from elsewhere, that step carried the whole face, and left its
         // panels unresolved at round-off, 561f's face 5).
         let lines = collapsed_lines(surface);
+        if swapped && !lines.is_empty() {
+            return None;
+        }
         let inner_line = |along_u: bool, (lo, hi): (f64, f64)| {
             lines
                 .iter()
@@ -2916,6 +3139,153 @@ impl Part {
                 .filter(|line| line.0 == along_u)
                 .map(|line| line.1)
                 .find(|&c| (lo - c).abs() < 1e-6 || (hi - c).abs() < 1e-6)
+        };
+        // Changing the lower limit adds a function of v alone to G. On a
+        // closed rectangle the two vertical sides traverse exactly the same
+        // v interval in opposite directions. Require native, gapless UV lines
+        // (including a line stored as a spline). One missing native curve
+        // leaves the original reference, even on a mixed trim.
+        // A dense side can see detail missed by its opposite. Exactly zero
+        // twist and exact coplanarity require an affine chart. Otherwise
+        // check every pole against the bilinear net to 1e-12 of scale.
+        // In both cases |twist| <= |x cross y| / (4 max(|x|, |y|)).
+        let cheaper_u = || -> Result<f64, &'static str> {
+            let boundary = boundary.ok_or("spatial trim")?;
+            let Surface::Freeform {
+                surface: s,
+                kind: "BSPLINE",
+            } = surface
+            else {
+                return Err("carrier");
+            };
+            if first != outer
+                || exterior.is_some()
+                || !lines.is_empty()
+                || spans != (f64::INFINITY, f64::INFINITY)
+                || pu
+                || pv
+                || s.degree_u.max(s.degree_v) > 5
+            {
+                return Err("carrier");
+            }
+            let mut dense = None;
+            let mut other = 0;
+            let mut extra_spline = false;
+            for (i, lp) in fc.loops.iter().enumerate() {
+                if lp.edges.len() != 4 {
+                    return Err("not rectangle");
+                }
+                let (mut begin, mut last, mut previous_axis) = (None, None, None);
+                for &(edge, forward) in &lp.edges {
+                    let trim = boundary.edges.get(&edge).ok_or("spatial trim")?;
+                    let curve = trim.native_curve().ok_or("transferred trim")?;
+                    let (a, b) = trim.interval;
+                    let (a, b) = if forward { (a, b) } else { (b, a) };
+                    let (p, q) = (curve.value(a), curve.value(b));
+                    if last.is_some_and(|end| end != p) {
+                        return Err("gap");
+                    }
+                    let fixed = usize::from(p[0] != q[0]);
+                    if previous_axis == Some(fixed)
+                        || p[fixed] != q[fixed]
+                        || p[1 - fixed] == q[1 - fixed]
+                    {
+                        return Err("not rectangle");
+                    }
+                    if f64::EPSILON * a.abs().max(b.abs()) > 1e-12 * (b - a).abs() {
+                        return Err("distant origin");
+                    }
+                    begin.get_or_insert(p);
+                    last = Some(q);
+                    previous_axis = Some(fixed);
+                    match curve {
+                        Curve::Line { dir, .. } if dir[fixed] == 0. => {
+                            if fixed == 0 {
+                                other += trim.nodes().ok_or("panels")?.len() - 1;
+                            }
+                        }
+                        Curve::Nurbs(c) if i == outer && fixed == 0 && dense.is_none() => {
+                            dense = Some((p[0], trim, c, (q[1] - p[1]) / (b - a)));
+                        }
+                        _ => extra_spline = true,
+                    }
+                }
+                if last != begin {
+                    return Err("gap");
+                }
+            }
+            let (u, trim, c, speed) = dense.ok_or("no spline")?;
+            if !s.weights.iter().flatten().all(|&w| w == s.weights[0][0]) {
+                return Err("rational surface");
+            }
+            let regular = |k: &[f64], d: usize| {
+                let n = k.len() - d - 1;
+                let spans = &k[d..=n];
+                let largest = spans.windows(2).map(|w| w[1] - w[0]).fold(0., f64::max);
+                d > 0
+                    && k[0] == k[d]
+                    && k[n] == k[n + d]
+                    && spans.windows(2).all(|w| w[1] - w[0] >= 0.5 * largest)
+            };
+            if !regular(&s.knots_u, s.degree_u) || !regular(&s.knots_v, s.degree_v) {
+                return Err("knot spacing");
+            }
+            if extra_spline {
+                return Err("additional curved side");
+            }
+            let (pts, k, d) = (c.control_points(), c.knots(), c.degree());
+            if d > 3
+                || !c.weights().iter().all(|&w| w == c.weights()[0])
+                || !pts.iter().all(|x| x[0] == u)
+            {
+                return Err("nonlinear side");
+            }
+            // Every derivative control must have the chord's velocity.
+            for (j, pair) in pts.windows(2).enumerate() {
+                let rate = d as f64 * (pair[1][1] - pair[0][1]) / (k[j + d + 1] - k[j + 1]);
+                if !(1. - 1e-12..=1. + 1e-12).contains(&(rate / speed)) {
+                    return Err("nonlinear side");
+                }
+            }
+            if u == start.0 || trim.nodes().ok_or("panels")?.len() - 1 < 4 * other {
+                return Err("cost");
+            }
+            let rows = &s.control_points;
+            let (a, b) = (&rows[0], &rows[rows.len() - 1]);
+            let n = a.len() - 1;
+            let x = geom::sub(b[0], a[0]);
+            let y = geom::sub(a[n], a[0]);
+            let twist = geom::sub(geom::sub(b[n], b[0]), y);
+            let normal = geom::cross(x, y);
+            let scale = geom::norm(normal) / geom::norm(x).max(geom::norm(y));
+            // The twist changes the normal by at most (|x|+|y|)|twist|.
+            if !(scale > 0. && geom::norm(twist) <= 0.25 * scale) {
+                return Err("twist");
+            }
+            // On a flat net the inverse chart verifies both coordinates.
+            // On a graph it cannot bound height: check the full bilinear lift.
+            if twist == [0.; 3]
+                && rows
+                    .iter()
+                    .flatten()
+                    .all(|&q| geom::dot(normal, geom::sub(q, a[0])) == 0.)
+            {
+                return patch::has_affine_chart(s)
+                    .then_some(u)
+                    .ok_or("affine chart");
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let r = patch::greville(&s.knots_u, s.degree_u, i);
+                let base = geom::add(a[0], geom::scale(x, r));
+                let delta = geom::add(y, geom::scale(twist, r));
+                for (j, &point) in row.iter().enumerate() {
+                    let v = patch::greville(&s.knots_v, s.degree_v, j);
+                    if geom::dist(point, geom::add(base, geom::scale(delta, v))) > 1e-12 * scale {
+                        return Err("bilinear lift");
+                    }
+                }
+            }
+            Ok(u)
         };
         let reference = if along_v {
             let (lo, hi) = domain.v_range();
@@ -2931,6 +3301,17 @@ impl Part {
         } else {
             pole.or(collapsed.0)
                 .or_else(|| inner_line(false, domain.u_range()))
+                .or_else(|| {
+                    let choice = cheaper_u();
+                    #[cfg(test)]
+                    {
+                        tests::DECISION.with(|r| r.set(Some(choice)));
+                        if let Some(u) = tests::FORCE_U.with(|r| r.get()) {
+                            return Some(u);
+                        }
+                    }
+                    choice.ok()
+                })
                 .unwrap_or(start.0)
         };
         // Every other loop of such a face bounds a hole in it: in parameter space the face lies
@@ -2944,9 +3325,9 @@ impl Part {
             .collect::<Option<_>>()?;
         // (The swept area, read only where the loops do not run round u, is measured from the
         // same reference.)
-        let u_ref = if along_v {
+        let u_ref = if winding_u {
             0.0
-        } else if cheaper.is_some() {
+        } else if cheaper.is_some() || swapped {
             start.0
         } else {
             reference
@@ -3064,7 +3445,13 @@ impl Part {
                             evaluate(at, v, active)
                         }
                     };
-                    integrate_resolved(range, sample, area_index, scale, degree)
+                    integrate_resolved(
+                        range,
+                        sample,
+                        area_index,
+                        projection.refinement_weight(scale),
+                        degree,
+                    )
                 };
                 let (sum, error) = if let Some(unit) = &uniform {
                     let (original, regular) = if along_v {
@@ -3190,7 +3577,7 @@ impl Part {
                 } else {
                     (panel.0, panel.3)
                 };
-                let winding = along_v || winds_v(&uv[i]);
+                let winding = winding_u || winds_v(&uv[i]);
                 let direction = direction(i, winding, swept)?;
                 net::record_direction(face, i, direction);
                 for k in 0..5 {
@@ -3199,7 +3586,7 @@ impl Part {
             }
             let mass = (mass[0] > 0.0
                 && mass.iter().all(|x| x.is_finite())
-                && split_errors.get() <= split_tolerance(mass[0]))
+                && projection.resolved(split_errors.get(), mass[0]))
             .then_some(mass);
             *observed = Some(FaceMass::legacy(mass));
             mass?;
@@ -3253,14 +3640,16 @@ impl Part {
                 swept = refined.3;
             }
             // A loop that winds round either parameter has no signed area to read.
-            let winding = along_v || winds_v(&uv[i]);
+            let winding = winding_u || winds_v(&uv[i]);
             let direction = direction(i, winding, swept)?;
             net::record_direction(face, i, direction);
             for k in 0..N {
                 total[k] += direction * sum[k];
             }
         }
-        (split_errors.get() <= split_tolerance(total[area_index].abs())).then_some(total)
+        projection
+            .resolved(split_errors.get(), total[area_index].abs())
+            .then_some(total)
     }
 
     /// How precisely a point beside a pole is placed: the file's uncertainty, kept within
@@ -6053,6 +6442,453 @@ mod tests {
         INTEGRAND_EVALUATIONS.with(|n| n.set(0));
         let value = run();
         (value, INTEGRAND_EVALUATIONS.with(|n| n.get()))
+    }
+
+    thread_local! {
+        pub(super) static FORCE_U: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+        pub(super) static DECISION: std::cell::Cell<Option<Result<f64,&'static str>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Review {
+        Ramp,
+        Slow,
+        Ridge,
+        Rational,
+        Turn(i8),
+        Gap,
+        Distant,
+        Compensating,
+        Uneven,
+        Sideways,
+        Native(usize, f64),
+        SlowLift,
+    }
+
+    // The two #744 reviews. The physical right edge is straight in every
+    // case. Its knots, unlike those of the opposite line, resolve the band.
+    fn review_part(case: Review, start: usize, hole: bool) -> Part {
+        use crate::brep::{Edge, Face, Loop, RawCurve2d, TrimCarrier};
+        use crate::nurbs::{NurbsCurve, NurbsSurface};
+        use Review::*;
+        let (d, c, b) = (1. / 2048., 49. / 128., 7. / 8.);
+        let (g, w) = (2f64.powi(-24), 2f64.powi(-40));
+        let z = f64::from(!matches!(case, Ramp | Slow | Ridge));
+        let twist = match case {
+            Native(_, t) => t,
+            SlowLift => 2f64.powi(-15),
+            _ => 0.,
+        };
+        let (a, r) = (17. * g / 64., 0.7666015625);
+        let vks = match case {
+            Uneven => vec![0., 17. / 64. - d, 17. / 64., 17. / 64. + d, 1.],
+            Ramp => vec![0., 17. / 64. - d, 17. / 64. + d, 1.],
+            Ridge => vec![0., 0.5 - d, 0.5, 0.5 + d, 1.],
+            Turn(_) => vec![0., b - g, b + g, 1.],
+            Gap => vec![0., a, a + g / 1024., 1.],
+            Distant => vec![0., 1e-12, 1.],
+            Compensating => vec![0., 2f64.powi(-54), r, r + 1. / 4096., 1.],
+            _ => vec![0., 1.],
+        };
+        let mut uks: Vec<f64> = (0..=8).map(|i| i as f64 / 8.).collect();
+        if matches!(case, Uneven | Sideways) {
+            uks[1] = 1. / 32.;
+        }
+        if let Turn(sign) = case
+            && sign != 0
+        {
+            uks.extend([c, c + sign as f64 / 4096.]);
+            uks.sort_by(f64::total_cmp);
+        }
+        let (pu, pv) = match case {
+            Rational => (2, 2),
+            Slow | SlowLift | Uneven | Sideways => (1, 2),
+            _ => (1, 1),
+        };
+        let ramp = |v: f64, i: usize| ((v - vks[i]) / (vks[i + 1] - vks[i])).clamp(0., 1.);
+        let clamped = |p: usize, k: &[f64]| [vec![0.; p], k.to_vec(), vec![1.; p]].concat();
+        let (ku, kv) = (clamped(pu, &uks), clamped(pv, &vks));
+        // Evaluate the quadratic blossoms at successive knots. For Uneven,
+        // a sideways bow spoils the chart, while three close knots support
+        // a velocity peak without an isolated position basis.
+        let pole = |i: usize, j: usize| {
+            let u = patch::greville(&ku, pu, i);
+            let v = patch::greville(&kv, pv, j);
+            let a = u - ku[i + 1] * ku[i + 2];
+            let y = match case {
+                Ramp => v + u / 4. * (ramp(v, 1) - v),
+                Slow if j == 1 => (1. + 127. * u) / 256.,
+                // Slow quadratic up to u=1/2, then blend to constant speed.
+                SlowLift if j == 1 => {
+                    let f = (2. * u - 1.).max(0.);
+                    (f + (1. - f) * 2f64.powi(-24)) * 0.5
+                }
+                Ridge if v == 0.5 => return [u, v, u.min(1. - u) / 512.],
+                Rational if j == 1 => ((1. - a) * w + a) / (1. + w),
+                Turn(_) => v + 0.25 * (2. * u - 1.).max(0.) * ramp(v, 1),
+                Gap => v + 0.5 * u.min(1. - u) * (ramp(v, 1) - v),
+                Distant => v + u / 4. * (ramp(v, 0) - v),
+                Compensating => v + u.min(1. - u) / 4096. * (ramp(v, 0) - ramp(v, 2)),
+                Sideways if i == 1 && j == 1 => return [u + 1. / 128., v, z],
+                Uneven if i == 1 => return [u + (v - kv[j + 1] * kv[j + 2]) / 128., v, z],
+                Uneven => {
+                    let alpha = 0.25 * (u - 0.5).max(0.).min(1. - u);
+                    (1. - alpha) * v + if j >= 3 { alpha } else { 0. }
+                }
+                _ => v,
+            };
+            [u, y, z + twist * u * v]
+        };
+        let rows: Vec<Vec<_>> = (0..ku.len() - pu - 1)
+            .map(|i| (0..kv.len() - pv - 1).map(|j| pole(i, j)).collect())
+            .collect();
+        let weights = if case == Rational {
+            vec![w, (1. + w) / 2., 1.]
+        } else {
+            vec![1.; rows[0].len()]
+        };
+        let weights = vec![weights; rows.len()];
+        let s = NurbsSurface::new(pu, pv, rows, weights, ku, kv).unwrap();
+        let surface = Surface::Freeform {
+            surface: Box::new(s),
+            kind: "BSPLINE",
+        };
+        let top = |u: f64| match case {
+            Turn(_) => b - (u - c).powi(2),
+            _ => 1.,
+        };
+        let n = match case {
+            Rational | Gap => 64,
+            SlowLift | Uneven | Sideways => 256,
+            Turn(_) => 128,
+            Distant | Compensating => 32,
+            Native(n, _) => n,
+            _ => 16,
+        };
+        let uniform = |n: usize, end| {
+            (0..=n)
+                .map(|i| end * i as f64 / n as f64)
+                .collect::<Vec<_>>()
+        };
+        let mut vs = uniform(n, top(1.));
+        vs.extend(vks.iter().copied().filter(|&v| v < top(1.)));
+        if case == Rational {
+            vs.extend((1..=44).map(|j| 2f64.powi(-j)));
+        }
+        vs.sort_by(f64::total_cmp);
+        vs.dedup();
+        let vertical = |u, degree, poles: &[f64], knots: Vec<f64>, weights| {
+            let mut multiplicities = vec![1; knots.len()];
+            multiplicities[0] = degree + 1;
+            *multiplicities.last_mut().unwrap() = degree + 1;
+            RawCurve2d::BSpline {
+                degree,
+                points: poles.iter().map(|&v| [u, v]).collect(),
+                multiplicities,
+                knots,
+                weights,
+            }
+        };
+        let xyz = |degree, pts: Vec<V3>, knots| {
+            let weights = vec![1.; pts.len()];
+            Curve::Nurbs(NurbsCurve::new(degree, pts, weights, knots).unwrap())
+        };
+        let mut edges = Vec::new();
+        let mut trims = std::collections::BTreeMap::new();
+        let mut rect = |x: f64, y: f64, right: f64, high: f64, inner: bool| {
+            let base = edges.len();
+            let left = if inner { high } else { top(x) };
+            let corners = [[x, y], [right, y], [right, high], [x, left]]
+                .map(|[u, v]| [u, v, z + twist * u * v]);
+            let mut uses = Vec::new();
+            for (k, (i, j)) in [(0, 1), (1, 2), (3, 2), (0, 3)].into_iter().enumerate() {
+                let (p, q) = (corners[i], corners[j]);
+                let [u, mut v, _] = p;
+                let dir = if k % 2 == 0 { [1., 0.] } else { [0., 1.] };
+                let (curve, uv) = if !inner && k == 1 {
+                    let pts = vs.iter().map(|&v| surface.value(1., v)).collect();
+                    let c = xyz(1, pts, [vec![0.], vs.clone(), vec![top(1.)]].concat());
+                    // The reporter's straight cubic reproduces v at Greville poles.
+                    let uv = if matches!(case, Native(..) | SlowLift) {
+                        let knots = clamped(3, &vs);
+                        let poles: Vec<_> =
+                            (0..n + 3).map(|i| patch::greville(&knots, 3, i)).collect();
+                        vertical(1., 3, &poles, vs.clone(), None)
+                    } else if matches!(case, Rational | Distant | Gap | Compensating) {
+                        // Give even very small UV spans finite parameter intervals.
+                        vertical(1., 1, &vs, uniform(vs.len() - 1, 1.), None)
+                    } else {
+                        vertical(1., 1, &vs, vs.clone(), None)
+                    };
+                    (c, uv)
+                } else if !inner && k == 2 && matches!(case, Turn(_)) {
+                    let arc = xyz(2, vec![p, [0.5, top(0.) + c, z], q], clamped(2, &[0., 1.]));
+                    // Split the exact parabola at the first crossing and its
+                    // vertex. Same locus, different speeds on its three pieces.
+                    let mut cp = vec![[0., top(0.)]];
+                    for ab in [0., c - d * 0.5, c, 1.].windows(2) {
+                        let (x, y) = (ab[0], ab[1]);
+                        cp.extend([[(x + y) / 2., b - (x - c) * (y - c)], [y, top(y)]]);
+                    }
+                    let uv = RawCurve2d::BSpline {
+                        degree: 2,
+                        points: cp,
+                        multiplicities: vec![3, 2, 2, 3],
+                        knots: vec![0., 0.5, 0.9375, 1.],
+                        weights: None,
+                    };
+                    (arc, uv)
+                } else if !inner && k == 3 && case == Gap {
+                    let left = xyz(1, vec![[0., g, z], q], clamped(1, &[0., 1.]));
+                    (left, vertical(0., 1, &[g, 1.], vec![0., 1.], None))
+                } else {
+                    if !inner && k == 3 && case == Distant {
+                        v = 10000.;
+                    }
+                    let line = Curve::Line {
+                        origin: [u, v, z],
+                        dir: geom::unit(geom::sub(q, p)).unwrap(),
+                    };
+                    let uv = match (inner, k, case) {
+                        // Rational speed along the same straight left side:
+                        // a native line would remove Slow's inverse stretch.
+                        (false, 3, Slow | Ridge) => {
+                            vertical(0., 1, &[0., 1.], vec![0., 1.], Some(vec![1e-4, 1.]))
+                        }
+                        (false, 3, Compensating) => {
+                            // The sparse side resolves only the second ramp.
+                            let cuts = [0., vks[2], vks[3], 1.];
+                            vertical(0., 1, &cuts, cuts.to_vec(), None)
+                        }
+                        _ => RawCurve2d::Line {
+                            point: [u, v],
+                            direction: dir,
+                            magnitude: 1.,
+                        },
+                    };
+                    (line, uv)
+                };
+                let samples = match &curve {
+                    Curve::Nurbs(c) => (0..=16)
+                        .map(|i| c.value(c.domain().1 * i as f64 / 16.))
+                        .collect(),
+                    _ => vec![p, q],
+                };
+                uses.push((base + k, (k < 2) != inner));
+                trims.insert(base + k, Some((TrimCarrier::Faces(vec![0]), uv)));
+                edges.push(Edge::new(curve, p, q, (base + i, base + j), true, samples));
+            }
+            if inner {
+                uses.reverse();
+            } else {
+                uses.rotate_left(start);
+            }
+            Loop::new(uses)
+        };
+        let mut loops = vec![rect(0., 0., 1., top(1.), false)];
+        if hole {
+            loops.push(rect(0.25, 0.625, 0.75, 0.875, true));
+        }
+        let mut part = Part::new(vec![Face::new(surface, loops)], edges, vec![]).with_file_pcurves(
+            Default::default(),
+            Default::default(),
+            (1., 1.),
+            Some(1e-7),
+        );
+        part.measure_trims = trims;
+        part
+    }
+
+    // Exercise the Green selector even when the public path uses patch cells.
+    fn walk(p: &Part, force: Option<f64>) -> (Option<[f64; 2]>, usize) {
+        FORCE_U.with(|v| v.set(force));
+        DECISION.with(|v| v.set(None));
+        let b = p.declared_boundary(0);
+        let (mass, count) = evaluations_of(|| {
+            p.integrate_boundary_from(
+                (0, b, None),
+                Projection::Stock(&std::cell::Cell::new(false)),
+                mass_density,
+                IntegralRule {
+                    components: Components::Prefix(5),
+                    observe_mass: None,
+                },
+                &mut None,
+                None,
+            )
+        });
+        FORCE_U.with(|v| v.set(None));
+        (mass.map(|m| [m[0], m[1]]), count)
+    }
+    fn check_review(case: Review, reason: &'static str, area: f64, flux: f64) {
+        let exact = |[a, f]: [f64; 2]| (a - area).abs() < 1e-12 && (f - flux).abs() < 1e-15;
+        for start in 0..2 {
+            let mut projected = review_part(case, start, false);
+            projected.measure_trims.clear();
+            assert!(
+                exact(projected.face_mass(0).unwrap()),
+                "projected {case:?} {start}"
+            );
+            let p = review_part(case, start, false);
+            let b = p.declared_boundary(0).unwrap();
+            assert_eq!(b.edges.len(), 4);
+            assert!(b.edges.values().all(|t| t.native_curve().is_some()));
+            assert!(exact(p.face_mass(0).unwrap()), "{case:?}");
+            if start == 0 {
+                let guarded = walk(&p, None).0.unwrap_or_else(|| panic!("{case:?}"));
+                assert_eq!(DECISION.with(|r| r.get()), Some(Err(reason)));
+                assert!(exact(guarded), "{case:?} {guarded:?}");
+                let forced = walk(&p, Some(1.)).0;
+                eprintln!("{case:?} {reason} {guarded:?} -> {forced:?}");
+                assert!(
+                    forced
+                        .is_none_or(|[a, f]| (a - guarded[0]).abs() > 1e-12
+                            || (f - guarded[1]).abs() > 1e-12),
+                    "{case:?} {forced:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reference_keeps_an_unverified_spatial_trim() {
+        let mut part = review_part(Review::Uneven, 0, false);
+        part.measure_trims.clear();
+        assert!(part.trim_grid(0, None, false).is_none());
+        walk(&part, None);
+        assert_eq!(DECISION.with(|r| r.get()), Some(Err("spatial trim")));
+        check_review(Review::Uneven, "knot spacing", 1., 1.);
+    }
+
+    #[test]
+    fn reference_preserves_the_ramp() {
+        check_review(Review::Ramp, "knot spacing", 1., 0.);
+    }
+
+    #[test]
+    fn reference_preserves_the_nonlinear_inverse() {
+        check_review(Review::Slow, "additional curved side", 1., 0.);
+    }
+
+    #[test]
+    fn reference_preserves_the_ridge() {
+        check_review(
+            Review::Ridge,
+            "knot spacing",
+            1.0004677180824841,
+            3. / 4194304.,
+        );
+    }
+
+    #[test]
+    fn reference_preserves_the_rational_square() {
+        check_review(Review::Rational, "rational surface", 1., 1.);
+    }
+
+    #[test]
+    fn reference_preserves_the_turning_edge() {
+        for sign in [-1, 0, 1] {
+            let area = 38237. / 49152.;
+            check_review(Review::Turn(sign), "not rectangle", area, area);
+        }
+    }
+
+    #[test]
+    fn reference_preserves_the_closing_gap() {
+        check_review(Review::Gap, "gap", 1., 1.);
+    }
+
+    #[test]
+    fn reference_preserves_the_distant_line() {
+        check_review(Review::Distant, "distant origin", 1., 1.);
+    }
+
+    #[test]
+    fn reference_preserves_both_compensating_ramps() {
+        check_review(Review::Compensating, "knot spacing", 1., 1.);
+    }
+
+    #[test]
+    fn reference_preserves_the_spatial_reviews_and_budget() {
+        use Review::*;
+        // The original reviews include projected edges, a single pcurve and
+        // physical rectangular holes. The holes are not rectangles in UV.
+        for start in 0..2 {
+            for (case, hole, pc) in [
+                (Ramp, false, false),
+                (Ramp, true, false),
+                (Ramp, false, true),
+                (Slow, false, false),
+                (Slow, false, true),
+                (Gap, true, false),
+                (Sideways, true, false),
+            ] {
+                let mut p = review_part(case, start, hole);
+                p.measure_trims.retain(|&i, _| pc && i == 1);
+                let target = if hole { 0.875 } else { 1. };
+                let [a, f] = p.face_mass(0).unwrap();
+                let flux = if matches!(case, Ramp | Slow) {
+                    0.
+                } else {
+                    target
+                };
+                assert!((a - target).abs() < 1e-12 && (f - flux).abs() < 1e-15);
+                walk(&p, None);
+                assert_eq!(DECISION.with(|r| r.get()), Some(Err("spatial trim")));
+                if case == Slow && !pc {
+                    let p = p.into_recognition_part();
+                    for limit in [43008, 100000, 112895, 112896] {
+                        let bounded = p.with_integration_budget(limit);
+                        assert_eq!(bounded.face_mass(0), Some([a, f]));
+                        assert!(bounded.integration_budget().unwrap().refused.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reference_moves_only_for_a_dominant_native_side() {
+        let measure = |n, start, expected| {
+            let p = review_part(Review::Native(n, 0.), start, true);
+            let [a, f] = p.face_mass(0).unwrap();
+            assert!((a - 0.875).abs() < 1e-12 && (f - 0.875).abs() < 1e-12);
+            let (mass, calls) = walk(&p, None);
+            assert!(mass.is_some());
+            assert_eq!(DECISION.with(|r| r.get()), Some(expected));
+            calls
+        };
+        measure(16, 0, Err("cost"));
+        let near = measure(256, 1, Err("cost"));
+        let far = measure(256, 0, Ok(1.));
+        assert!(near > 0 && far <= near * 2);
+    }
+
+    #[test]
+    fn reference_accepts_a_bounded_twist() {
+        // z = 1 + uv/8. Integrate sqrt(1 + (u²+v²)/64) by its binomial
+        // series on the unit square. The flux density is 1 - uv/8.
+        let p = review_part(Review::Native(256, 0.125), 0, false);
+        let [a, f] = walk(&p, None).0.unwrap();
+        assert_eq!(DECISION.with(|r| r.get()), Some(Ok(1.)));
+        assert!((a - 1.0051895061700595).abs() < 1e-12 && (f - 0.96875).abs() < 1e-12);
+
+        let p = review_part(Review::Native(256, 0.5), 0, false);
+        assert!(walk(&p, None).0.is_some());
+        assert_eq!(DECISION.with(|r| r.get()), Some(Err("twist")));
+    }
+
+    #[test]
+    fn reference_rejects_a_slow_nonbilinear_lift() {
+        // The native left line misses a narrow area contribution near v=0.
+        // Reference area from integrating |Su x Sv| on dyadically split
+        // intervals at v=0 and u=1/2. Flux is 1 - (5 + 7 * 2^-24) / (48 * 2^15).
+        let p = review_part(Review::SlowLift, 0, false);
+        let [a, f] = walk(&p, None).0.unwrap();
+        assert_eq!(DECISION.with(|r| r.get()), Some(Err("bilinear lift")));
+        assert!((a - 1.000000000458052).abs() < 1e-12 && (f - 0.9999968210853467).abs() < 1e-12);
+        let [forced, _] = walk(&p, Some(1.)).0.unwrap();
+        assert!((forced - a).abs() > 1e-12);
     }
 
     fn fixture_part(name: &str) -> Part {

@@ -46,6 +46,9 @@ first two moments of area in both parameters. Sum absolute discrepancies
 across cells so errors in separate spans cannot cancel. Exhaustion of the
 work or refinement limit refuses the cell integral.
 
+On a guarded patch a closed spline rim can match a whole side when its vertices, knots,
+degree, weights and controls match and the topological edge makes a
+full turn. Use the edge sense to resolve direction at coincident ends.
 A closed piecewise linear direction allows a strip of consecutive rows to
 cross the seam when only one of the two strips matches the edges. A pair
 of opposite collapsed sides can leave just two bounding curves.
@@ -67,6 +70,35 @@ If only the boundary projects affinely, the corner tangents can supply
 a candidate parameter curve. Require disjoint cones for the projected
 control differences in u and v so that the surface has a single sheet
 over the projection. Check all three components of the lift.
+
+On a guarded open strip, the file may also supply a unique local
+pcurve for each of four spatial spline masters. Require disjoint
+forward cones in both directions, combining the symmetric basis
+products for rational rows. Check that the spatial curves cover their
+domains, that the pcurves join exactly, and that their lifts follow
+the masters within file uncertainty and a relative distance limit.
+Cut the longitudinal lines at every surface break. Require the
+transverse splines to stay in the terminal cells and test on the union
+of spatial and parameter knots. Charge each span's peak sampled
+deviation times its control polygon length against the measured area.
+Integrate the pcurves themselves, including their sideways motion.
+
+A closed strip can have several spline edges per rim. Require identical
+end columns including weights and opposite uses of one seam. Its two
+spatial contributions cancel. Put those uses at opposite ends of the
+parameter rectangle. Check each longitudinal segment against its own
+spatial master on the union of the curve and surface breaks. The directed
+parameter intervals must cover each rim once and join exactly.
+
+On an open single-sheet strip a selected pcurve on a neighbouring sphere
+can leave and rejoin the side at minimum u. Integrate the complete patch
+and subtract the strip between that side and the transferred curve using
+the integral along u against dv. Check the other three sides in native
+parameters or by matching the entire shared rational Bézier net across
+the two patches. Split at source knots, receiving knots and detected
+contacts with the side. Check forward progress in v and bound the
+deviation from the side. Both nested rules charge their errors against
+the patch area.
 
 Express each curve segment as a positive-weight rational Bézier piece.
 A knot line's signed distances from the homogeneous controls give its
@@ -93,6 +125,14 @@ cannot be retried on a different loop of projected edges. Include the
 short UV connectors from the preferred walk. For gaps that exceed the
 parameter tolerance on multi-loop native trims, check their physical
 length against file uncertainty, splitting at intervening knot lines.
+For a local loop on a carrier closed in u, the terminal spans can be
+outside the projection altogether. Bound both terminal nets in one box.
+For each spatial edge span choose a surface point and a ball about it
+containing the active edge controls. If the distance to the box exceeds
+twice the radius, every point on that span has a closer witness than
+any point in the terminal bands. Require this for every span and a
+non-winding loop inside the intervening parameter range. Interior bands
+and terminal bands in v still require the original checks.
 Other spatial trims retain the projected walk below. The
 quadrature comparisons estimate error and provide no rigorous enclosure
 for arbitrary rational surfaces.

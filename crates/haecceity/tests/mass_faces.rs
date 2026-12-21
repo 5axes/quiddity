@@ -2526,3 +2526,194 @@ fn small_split_errors_at_a_bend_accumulate_across_the_boundary() {
         relative(part.face_moments(0).unwrap().area, exact, 1e-11);
     }
 }
+
+/// Both closed rims reproduce the spline's full knot vectors, poles and
+/// weights. The two uses of the seam run in opposite directions.
+#[test]
+fn closed_spline_rims_bound_a_whole_chamfer() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/chamfer_sweep_caps.step.gz");
+    let part = read_step_file(&path).unwrap();
+    // Independent de Boor integration of the STEP trim, Gauss orders 8 and 12
+    // on each of 604 spans. The solid reference is springrep 2.3.0's.
+    let [area, flux] = part.face_mass(3).unwrap();
+    relative(area, 6.147_996_493_270_569, 1e-11);
+    relative(flux, -4.123_412_722_177_31, 1e-11);
+    relative(part.face_moments(3).unwrap().area, area, 1e-11);
+    let (v, a) = part.solid_mass(0).unwrap();
+    relative(v, 178.645_241_507_200_2, 1e-9);
+    relative(a, 202.006_420_150_561_4, 1e-9);
+}
+
+#[test]
+fn fitted_rims_need_not_project_into_the_corner_rectangle() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/chamfer_repeated_knot.step.gz");
+    let part = read_step_file(&path).unwrap();
+    // The corner-tangent projection puts the first vertex at u = 1.026...
+    // De Boor on the file's actual pcurves and all 390 surface spans,
+    // Gauss orders 8 and 12. Solid V and A from springrep 2.3.0.
+    let [area, flux] = part.face_mass(6).unwrap();
+    relative(area, 31.276_317_089_326_78, 1e-11);
+    relative(flux, -84.892_451_073_891_13, 1e-11);
+    relative(part.face_moments(6).unwrap().area, area, 1e-11);
+    let (v, a) = part.solid_mass(0).unwrap();
+    relative(v, 2_560.159_285_020_757, 1e-9);
+    relative(a, 1_281.519_283_947_129_7, 1e-9);
+
+    // Keep the same vertices and pcurves but bow a 3D master away from
+    // the patch. A local pcurve alone cannot authorize the answer.
+    let bytes =
+        haecceity::step::decode_step_file_bytes(&path, std::fs::read(&path).unwrap()).unwrap();
+    let step = String::from_utf8(bytes).unwrap();
+    let changed = step.replace(
+        "#1953=CARTESIAN_POINT('',(0.0,",
+        "#1953=CARTESIAN_POINT('',(0.01,",
+    );
+    assert_ne!(step, changed);
+    let part = haecceity::read_step(changed.as_bytes()).unwrap();
+    assert!(part.face_mass(6).is_none());
+}
+
+#[test]
+fn fitted_rims_on_a_rational_strip_without_an_affine_chart() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fillet_repeated_knot.step.gz");
+    let part = read_step_file(&path).unwrap();
+    // Rational de Boor, Gauss orders 12 and 16 on each of 262 spans
+    // with the end trims integrated separately. Solid from springrep 2.3.0.
+    let [area, flux] = part.face_mass(6).unwrap();
+    relative(area, 27.358_017_731_646_7, 1e-11);
+    relative(flux, -79.659_784_018_919_26, 1e-11);
+    relative(part.face_moments(6).unwrap().area, area, 1e-11);
+    let (v, a) = part.solid_mass(0).unwrap();
+    relative(v, 2_567.428_547_668_121, 1e-9);
+    relative(a, 1_286.029_735_486_653_2, 1e-9);
+}
+
+/// #790. At height z the original rectangle occupies one angular interval
+/// per radius. Turning it adds π/2 to each interval. Integrate that union
+/// and its exposed surfaces, including the two flat sectors at z = ±2.
+#[test]
+fn a_turned_coin_has_a_complete_patch_tangent_at_its_rim() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/coin-turned-about-a-line-through-its-rim.step.gz");
+    let part = read_step_file(&path).unwrap();
+    // Face #2127 is the planar ruled patch at z = -2. Integrating the
+    // STEP quintic rows span by span gives this area (55-digit arithmetic).
+    let area = 0.196_349_540_829_770_62;
+    relative(part.face_moments(6).unwrap().area, area, 1e-12);
+    let [a, flux] = part.face_mass(6).unwrap();
+    relative(a, area, 1e-12);
+    relative(flux, 2. * area, 1e-12);
+    let (v, a) = part.solid_mass(0).unwrap();
+    // Other faces already measured on the base approximate the circular sweep with polynomials.
+    relative(v, 46.547_001_074_934_47, 1e-9);
+    relative(a, 71.455_057_153_901_05, 1e-9);
+}
+
+/// #790. A quarter sphere of radius 3 joins two straight runs. Its
+/// generating circle covers the sphere twice, with opposite normals.
+#[test]
+fn round_pipe_meridians_bound_one_quarter_of_the_sphere() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/round-cornered-pipe.step.gz");
+    let part = read_step_file(&path).unwrap();
+    let [a, flux] = part.face_mass(2).unwrap();
+    relative(a, 9. * PI, 1e-12);
+    relative(flux, -27. * PI, 1e-12);
+    relative(part.face_moments(2).unwrap().area, 9. * PI, 1e-12);
+    // Subtract one quarter of the cylinders' Steinmetz overlap and
+    // the two covered strips, then add the outer ball quadrant.
+    let (v, a) = part.solid_mass(0).unwrap();
+    relative(v, 549. * PI - 36., 1e-12);
+    relative(a, 387. * PI - 36., 1e-12);
+}
+
+fn changed_trim_refuses(name: &str, face: usize, from: &str, to: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/{name}.step.gz"));
+    let bytes =
+        haecceity::step::decode_step_file_bytes(&path, std::fs::read(&path).unwrap()).unwrap();
+    let step = String::from_utf8(bytes).unwrap();
+    assert_eq!(step.matches(from).count(), 1);
+    let part = haecceity::read_step(step.replace(from, to).as_bytes()).unwrap();
+    assert!(part.face_mass(face).is_none());
+}
+
+fn bench_trim(name: &str, faces: &[(usize, f64, f64)], solid: (f64, f64), tolerance: f64) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/{name}.step.gz"));
+    let part = read_step_file(&path).unwrap();
+    for &(face, area, flux) in faces {
+        let [a, f] = part.face_mass(face).unwrap();
+        relative(a, area, 1e-10);
+        relative(f, flux, 1e-10);
+        relative(part.face_moments(face).unwrap().area, area, 1e-10);
+    }
+    let (v, a) = part.solid_mass(0).unwrap();
+    relative(v, solid.0, tolerance);
+    relative(a, solid.1, tolerance);
+}
+
+#[test]
+fn split_spline_rims_and_a_repeated_seam() {
+    // Rational de Boor on the full strip, orders 12 and 16 per knot span.
+    bench_trim(
+        "nb-tee",
+        &[(5, 26.503_809_871_364_77, 146.440_019_180_099_17)],
+        (4_786.206_212_384_999, 1_906.169_728_39),
+        1e-10,
+    );
+    // Bow one spatial segment while keeping the vertices and all pcurves.
+    changed_trim_refuses(
+        "nb-tee",
+        5,
+        "#680=CARTESIAN_POINT('',(0.122",
+        "#680=CARTESIAN_POINT('',(0.132",
+    );
+}
+
+#[test]
+fn transferred_spherical_trims_cut_into_the_fillet() {
+    // De Boor on each knot cell minus the projected spherical pcurve's
+    // strip, split at contacts with u0, Gauss orders 14 and 20.
+    // Solid reference from OCCT GProp on this particular export.
+    bench_trim(
+        "oc-vane",
+        &[
+            (3, 207.164_511_995_294_4, -1_872.666_376_078_372_2),
+            (6, 207.034_629_879_948_03, -1_871.520_070_381_162),
+        ],
+        (199_664.851_452_732_75, 68_173.026_853_174_33),
+        1e-9,
+    );
+    // A small change on the other patch leaves the transverse endpoints
+    // intact but breaks equality of the shared rational control nets.
+    changed_trim_refuses(
+        "oc-vane",
+        3,
+        "#1442 = CARTESIAN_POINT('',(87.781811",
+        "#1442 = CARTESIAN_POINT('',(87.781812",
+    );
+}
+
+#[test]
+fn spatial_lens_trim_is_separated_from_the_terminal_span() {
+    // De Boor on both cubic edges and the rational sphere, projecting
+    // radially. Outer/inner orders 6/10 and 9/14 per span.
+    bench_trim(
+        "sr-lens",
+        &[(0, 62.831_853_047_940_62, 163.362_817_910_332_46)],
+        (108.908_545_324_446_17, 125.663_706_143_591_72),
+        5e-10,
+    );
+    // Pull the terminal control hull into the plane of the trim.
+    changed_trim_refuses(
+        "sr-lens",
+        0,
+        "#53=CARTESIAN_POINT('',(-8.0,",
+        "#53=CARTESIAN_POINT('',(0.0,",
+    );
+}

@@ -21,6 +21,8 @@ pub(crate) struct Recorded {
     /// The integration chose its side from the face's geometry, not from a loop sign (a
     /// spindle-torus cap, a closed spline without a boundary).
     geometric: bool,
+    // The outer loop and only the loops actually subtracted by this integral.
+    pub(super) holes: Option<Box<(usize, Vec<usize>)>>,
 }
 
 thread_local! {
@@ -44,6 +46,10 @@ pub(super) fn record_direction(face: usize, i: usize, direction: f64) {
     with_top(face, |r| r.directions.push((i, direction)));
 }
 
+pub(super) fn record_holes(face: usize, outer: usize, holes: Vec<usize>) {
+    with_top(face, |r| r.holes = Some(Box::new((outer, holes))));
+}
+
 /// A new attempt at integrating `face` starts: an abandoned attempt's directions are not
 /// the published one's.
 pub(super) fn restart_directions(face: usize) {
@@ -56,6 +62,7 @@ pub(super) fn record_geometric(face: usize) {
         *r = Recorded {
             directions: Vec::new(),
             geometric: true,
+            holes: None,
         }
     });
 }
@@ -339,9 +346,33 @@ impl Part {
         static NONE: Recorded = Recorded {
             directions: Vec::new(),
             geometric: false,
+            holes: None,
         };
         self.raw_face_terms(face)?;
         Some(self.cache[face].sides.get().unwrap_or(&NONE))
+    }
+
+    /// A positive outer-minus-holes integral with consistent sides must
+    /// keep its answer, even if a different reading looks plausible.
+    pub(super) fn needs_parity(
+        &self,
+        face: usize,
+        outer: usize,
+        sweeps: impl Iterator<Item = (usize, f64)>,
+    ) -> bool {
+        let mut area = 0.;
+        let mut old = Recorded::default();
+        for (i, sweep) in sweeps {
+            if sweep == 0. || !sweep.is_finite() {
+                return false;
+            }
+            let dir = sweep.signum() * if i == outer { 1. } else { -1. };
+            area += dir * sweep;
+            old.directions.push((i, dir));
+        }
+        area <= 0.
+            || old.directions.windows(2).any(|w| w[0].1 != w[1].1)
+                && self.face_side(face, &old) == FaceSide::Mixed
     }
 
     /// The face's side as the integration that published its mass took it.
@@ -786,6 +817,7 @@ impl Part {
         let recorded = Recorded {
             directions: vec![(0, swept.signum())],
             geometric: false,
+            holes: None,
         };
         Some(self.face_side(face, &recorded))
     }
@@ -1398,8 +1430,9 @@ impl Part {
 
 /// Beside a pole Newton can settle on the opposite meridian (#791). A change
 /// of branch then looks like half a turn, with rounding deciding which way.
-/// Retry a clear miss half a turn away, keeping only a fit to the spatial
-/// sample. A real half turn still counts.
+/// Retry a clear miss half a turn away, keeping only a foot that is not itself
+/// a miss (a writer's fitted edge lies up to 1e-8 off the surface). A real half
+/// turn still counts.
 pub(super) fn revolution_sample(
     s: &crate::nurbs::NurbsSurface,
     p: V3,
@@ -1424,7 +1457,7 @@ pub(super) fn revolution_sample(
         let half = 0.5 * (hi - lo);
         let opposite = if u < lo + half { u + half } else { u - half };
         let (other, error) = sample(Some((opposite, v)));
-        if error <= 1e-12 * scale {
+        if error <= 1e-7 * scale {
             return other;
         }
     }

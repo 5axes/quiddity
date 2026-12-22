@@ -230,6 +230,7 @@ pub(crate) struct TrimSamples {
 
 #[derive(Debug, Default)]
 pub(crate) struct DeclaredBoundary {
+    stalled: bool,
     pub(crate) edges: BTreeMap<usize, EdgeTrim>,
     pub(crate) loops: OnceLock<Option<Vec<UvLoop>>>,
     pub(crate) domain: OnceLock<Option<crate::uv::FaceDomain>>,
@@ -817,6 +818,7 @@ impl DeclaredBoundary {
             .collect();
         Self {
             edges,
+            stalled: self.stalled,
             ..DeclaredBoundary::default()
         }
     }
@@ -866,7 +868,7 @@ impl Part {
         } else {
             &cache.declared
         };
-        selected
+        let boundary = selected
             .get_or_init(|| {
                 // Both modes qualify in file coordinates, including near the uncertainty limit.
                 let boundary = if let Some(origin) = &self.integral_origin {
@@ -875,11 +877,20 @@ impl Part {
                         .boundary_in_file_frame(face, mesh)?
                         .placed(&origin.placement)
                 } else {
-                    self.read_declared_boundary(face, mesh)?
+                    // A failed validation leaves projection to check its own feet.
+                    let (trial, stalled) = track_feet(|| self.read_declared_boundary(face, mesh));
+                    let mut boundary = trial?;
+                    boundary.stalled = stalled;
+                    boundary
                 };
                 Some(Box::new(boundary))
             })
-            .as_deref()
+            .as_deref()?;
+        // The first reader may have been outside the publication's watch.
+        if boundary.stalled {
+            STALLED_FOOT.set(true);
+        }
+        Some(boundary)
     }
 
     /// A full circle revolved about a diameter covers the sphere twice.
@@ -991,35 +1002,55 @@ impl Part {
     /// with zero residual (#791). Only change sheets as a whole. Require
     /// a unique local pcurve for every edge, with its lift following the
     /// STEP master at the same parameters within file uncertainty.
+    ///
+    /// Any revolved circle is admitted too, whatever surface it sweeps. The
+    /// case that needs it is a circle covering a zone of a sphere twice, with
+    /// opposite normals. A circle's angles map exactly to the rational
+    /// quadrants, so the lift is smooth across them. Hold it to the coordinate
+    /// floor, however loose the file: the neighbours still integrate along
+    /// the master.
     fn folded_boundary(
         &self,
         face: usize,
         master: impl Fn(usize) -> Option<ParamCurve>,
         tolerance: f64,
     ) -> Option<DeclaredBoundary> {
+        use crate::brep::{RawProfile, SweptSource};
+
         let surface = &self.faces[face].surface;
-        let Surface::Freeform {
-            surface: s,
-            kind: "BSPLINE",
-        } = surface
-        else {
+        let Surface::Freeform { surface: s, kind } = surface else {
             return None;
         };
-        // Restrict the lift comparison to a single polynomial patch.
-        // Multiple cells would require cuts at their preimages too.
-        if s.control_points.len() != s.degree_u + 1
-            || s.control_points[0].len() != s.degree_v + 1
-            || !s.weights.iter().flatten().all(|&w| w == s.weights[0][0])
-            || s.degree_u == 1 && s.degree_v == 1
-        {
-            return None;
-        }
+        let (axes, limit) = match *kind {
+            // Restrict the lift comparison to a single polynomial patch.
+            // Multiple cells would require cuts at their preimages too.
+            "BSPLINE"
+                if s.control_points.len() == s.degree_u + 1
+                    && s.control_points[0].len() == s.degree_v + 1
+                    && s.weights.iter().flatten().all(|&w| w == s.weights[0][0])
+                    && !(s.degree_u == 1 && s.degree_v == 1) =>
+            {
+                ([Axis::ID; 2], tolerance)
+            }
+            "REVOLUTION"
+                if s.domain() == (0., 4., 0., 4.)
+                    && matches!(
+                        self.face_swept(face),
+                        Some(SweptSource::Revolution {
+                            profile: RawProfile::Circle { .. },
+                            ..
+                        })
+                    ) =>
+            {
+                (parameters::swept_axes(self, face)?, geom::COORD_FLOOR)
+            }
+            _ => return None,
+        };
         let spans = self.face_closed_spans(face);
         let mut local = DeclaredBoundary::default();
         let mut opposite = false;
         for &(e, _) in self.faces[face].loops.iter().flat_map(|lp| &lp.edges) {
             let selected = master(e)?;
-            let transfer = selected.transfer.as_ref()?;
             let mut choices = self
                 .file_pcurves(face)
                 .iter()
@@ -1030,7 +1061,7 @@ impl Part {
             }
             let curve = ParamCurve {
                 source: Arc::new(scaled_pcurve(raw, 1., 1.)?),
-                axes: [Axis::ID; 2],
+                axes,
                 transfer: None,
             };
             let trim = resolve(
@@ -1041,6 +1072,11 @@ impl Part {
                 false,
                 Vec::new(),
             )?;
+            // A master written on this face is already its local pcurve.
+            let Some(transfer) = selected.transfer.as_ref() else {
+                local.edges.insert(e, trim);
+                continue;
+            };
             let (a, b) = trim.interval;
             let mut breaks = Vec::new();
             for c in [&trim.curve.source, &selected.source] {
@@ -1060,7 +1096,7 @@ impl Part {
                     let (_, p) = selected.lifted(t, transfer)?;
                     let (u, v) = trim.surface_uv(surface, t);
                     let residual = geom::dist(p, surface.value(u, v));
-                    if !residual.is_finite() || residual > tolerance {
+                    if !residual.is_finite() || residual > limit {
                         return None;
                     }
                     if !opposite

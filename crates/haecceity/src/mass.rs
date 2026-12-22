@@ -907,6 +907,78 @@ pub(crate) fn collapsed_lines(surface: &Surface) -> Vec<(bool, f64)> {
     lines
 }
 
+/// [`collapsed_lines`], and every line of constant v inside a knot span where a revolved
+/// profile crosses its axis: a whole circle revolved about a chord has two such poles.
+/// Row 0 and the row half a turn from it mirror each other in the axis, so half their
+/// difference is the profile's signed distance from it.
+fn pole_lines(surface: &Surface) -> Vec<(bool, f64)> {
+    let mut lines = collapsed_lines(surface);
+    let Surface::Freeform {
+        kind: "REVOLUTION",
+        surface: s,
+    } = surface
+    else {
+        return lines;
+    };
+    let rows = &s.control_points;
+    if !closed_spans(surface).0.is_finite() || rows.len() < 3 || rows.len().is_multiple_of(2) {
+        return lines;
+    }
+    // The control polygon bounds the profile: with every point on one side, no crossing.
+    let across: Vec<V3> = rows[0]
+        .iter()
+        .zip(&rows[rows.len() / 2])
+        .map(|(&p, &q)| geom::sub(p, q))
+        .collect();
+    let Some(&widest) = across
+        .iter()
+        .max_by(|a, b| geom::norm(**a).total_cmp(&geom::norm(**b)))
+    else {
+        return lines;
+    };
+    let Some(e) = geom::unit(widest) else {
+        return lines;
+    };
+    if across.iter().all(|&d| geom::dot(d, e) >= 0.) {
+        return lines;
+    }
+    let (u0, u1, v0, v1) = s.domain();
+    let (lo, hi) = s.control_bounds();
+    let tiny = 1e-9 * geom::dist(lo, hi).max(1e-300);
+    let radius = |v: f64| geom::dot(geom::sub(s.value(u0, v), s.value(0.5 * (u0 + u1), v)), e);
+    const SAMPLES: usize = 16;
+    for span in breaks(&s.knots_v, s.degree_v).windows(2) {
+        let at = |k: usize| span[0] + (span[1] - span[0]) * k as f64 / SAMPLES as f64;
+        for k in 0..SAMPLES {
+            let (mut a, mut b) = (at(k), at(k + 1));
+            let (ra, rb) = (radius(a), radius(b));
+            if ra * rb > 0. || (ra == 0. && k == 0) || (rb == 0. && k + 1 == SAMPLES) {
+                continue;
+            }
+            for _ in 0..60 {
+                let mid = 0.5 * (a + b);
+                if (radius(mid) < 0.) == (ra < 0.) {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+            let v = 0.5 * (a + b);
+            let pole = s.value(u0, v);
+            let known = lines
+                .iter()
+                .any(|&(along_u, c)| along_u && (c - v).abs() <= 1e-9 * (v1 - v0));
+            if !known
+                && (1..=8)
+                    .all(|k| geom::dist(s.value(u0 + (u1 - u0) * k as f64 / 8., v), pole) <= tiny)
+            {
+                lines.push((true, v));
+            }
+        }
+    }
+    lines
+}
+
 /// The parameter spans across which a B-spline surface closes on itself (its sides of
 /// constant u, or of constant v, coincide), infinite where it does not.
 pub(crate) fn closed_spans(surface: &Surface) -> (f64, f64) {
@@ -951,6 +1023,72 @@ fn wrap_closed(surface: &Surface, spans: (f64, f64), (u, v): (f64, f64)) -> (f64
         }
     };
     (wrap(u, u0, u1, spans.0), wrap(v, v0, v1, spans.1))
+}
+
+/// Whether the loop goes out from one pole of the surface to another and back, on one side of
+/// the pair: it bounds a strip between them, not a turn about either. A pole's samples carry no
+/// parameter along its line, so adding up their steps can count a turn from round-off.
+/// `lines` are the surface's [`pole_lines`].
+fn pole_to_pole(
+    surface: &Surface,
+    spans: (f64, f64),
+    lines: &[(bool, f64)],
+    lp: &UvLoop,
+    along_u: bool,
+) -> bool {
+    let Some(s) = surface.chart() else {
+        return false;
+    };
+    let (u0, u1, v0, v1) = s.domain();
+    // The parameter across the lines, its two ends one line where the surface closes.
+    let (first, last, span) = if along_u {
+        (v0, v1, spans.1)
+    } else {
+        (u0, u1, spans.0)
+    };
+    let one_end = |y: f64| {
+        if span.is_finite() && (y - last).abs() <= 1e-9 {
+            first
+        } else {
+            y
+        }
+    };
+    let mut poles: Vec<f64> = lines
+        .iter()
+        .filter(|line| line.0 == along_u)
+        .map(|line| one_end(line.1))
+        .collect();
+    poles.dedup();
+    if poles.len() < 2 {
+        return false;
+    }
+    let ys: Vec<f64> = lp
+        .points
+        .iter()
+        .map(|p| one_end(if along_u { p.1 } else { p.0 }))
+        .collect();
+    // Round the loop: the pole it is at, or none.
+    let mut runs: Vec<Option<f64>> = ys
+        .iter()
+        .map(|y| poles.iter().copied().find(|c| (y - c).abs() <= 1e-9))
+        .collect();
+    runs.dedup();
+    if runs.len() > 1 && runs.first() == runs.last() {
+        runs.pop();
+    }
+    let visits: Vec<f64> = runs.iter().copied().flatten().collect();
+    let &[a, b] = visits.as_slice() else {
+        return false;
+    };
+    let mut between = ys
+        .iter()
+        .filter(|&&y| (y - a).abs() > 1e-9 && (y - b).abs() > 1e-9)
+        .map(|&y| (y > a) != (y > b));
+    a != b
+        && runs.len() == 4
+        && between
+            .next()
+            .is_some_and(|side| between.all(|other| other == side))
 }
 
 /// Whether a loop on a surface closed in u (across `span`) winds round it: its parameters, each
@@ -1024,7 +1162,8 @@ struct PoleStep {
     /// The span across which the surface closes in that parameter.
     span: f64,
     /// Whether the step is taken the face's way (`sense` holds). On a loop coming to the same
-    /// line twice (a bow) it is not: the step only takes the next edge up on its own parameter,
+    /// line twice (a bow) only the cut identified by [`Self::bow_cut`] is sided. The other
+    /// steps take the next edge up on its own parameter,
     /// on the turn nearest the walk, so that its first node's inversion is seeded there and a
     /// point beside the pole is held there (#659: seeded on the previous edge's parameter, a
     /// bow's first node beside the pole was inverted to a wrong point, 6e-6 of its volume).
@@ -1032,6 +1171,52 @@ struct PoleStep {
 }
 
 impl PoleStep {
+    /// A corroborated bow can visit its meridians in circular order, alternating
+    /// between two poles. If the short steps make one turn, the walk implicitly
+    /// drops that turn at the first edge. Dropping it at the other pole measures
+    /// the complement (#830). Close the lift across a gap between sectors instead:
+    /// there the short step runs against the face's sense. Choose the widest such
+    /// gap to keep the lifted range small. The walk still checks closure and sense.
+    fn bow_cut(steps: &[Option<(usize, Self)>]) -> Option<usize> {
+        let (a, first) = steps.first().copied().flatten()?;
+        let (b, _) = steps.get(1).copied().flatten()?;
+        if a == b || !steps.len().is_multiple_of(2) {
+            return None;
+        }
+        let short = |x: f64| {
+            let turns = x / first.span;
+            turns - turns.round()
+        };
+        let mut travel = 0.0_f64;
+        let mut widest = 0.0;
+        let mut cut = None;
+        for (k, &entry) in steps.iter().enumerate() {
+            let (line, step) = entry?;
+            let (_, next) = steps[(k + 1) % steps.len()]?;
+            // The readings near the two ends must identify the same meridian.
+            if line != [a, b][k % 2]
+                || step.along_u != first.along_u
+                || step.sense == next.sense
+                || short(next.before - step.after).abs() > 1e-7
+            {
+                return None;
+            }
+            let gap = short(step.after - step.before);
+            if gap.abs() <= 1e-7 || gap.abs() >= 0.5 - 1e-7 || gap * travel < 0. {
+                return None;
+            }
+            travel += gap;
+            if -step.sense * gap > widest {
+                widest = gap.abs();
+                cut = Some(k);
+            }
+        }
+        if (travel.abs() - 1.).abs() > 1e-7 {
+            return None;
+        }
+        cut
+    }
+
     /// The parameter after the step, lifted from `from` (the loop's lift of `before`): the step
     /// runs the loop's way along the line, a whole turn where it ends where it began (a seam).
     fn lift(&self, from: f64) -> f64 {
@@ -1304,6 +1489,75 @@ pub(super) fn foot(
     )
 }
 
+thread_local! {
+    /// Whether the current face encountered an unresolved projection at a fold.
+    static STALLED_FOOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Isolate a nested publication or a declared-boundary trial from its caller.
+fn track_feet<T>(run: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STALLED_FOOT.set(self.0);
+        }
+    }
+    let _restore = Restore(STALLED_FOOT.replace(false));
+    (run(), STALLED_FOOT.get())
+}
+
+/// Refuse the whole face on a stall, except for a rejected declared boundary
+/// or a side probe proved harmless in [`Part::boundary_integral`].
+fn watch_feet(integrate: impl FnOnce() -> FaceMass) -> FaceMass {
+    let (mut mass, stalled) = track_feet(integrate);
+    if stalled {
+        mass.terms = None;
+    }
+    mass
+}
+
+/// Refuse an integration whose projections stall at a fold, wherever it runs:
+/// a moment integral after the mass is cached publishes numbers too. The stall
+/// stays recorded for an enclosing [`watch_feet`], which then refuses its face.
+fn refuse_on_stall<T>(integrate: impl FnOnce() -> Option<T>) -> Option<T> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STALLED_FOOT.set(self.0 || STALLED_FOOT.get());
+        }
+    }
+    let _restore = Restore(STALLED_FOOT.replace(false));
+    let result = integrate();
+    if STALLED_FOOT.get() { None } else { result }
+}
+
+fn stall_tolerance((lo, hi): (V3, V3)) -> f64 {
+    // A converged foot can lose precision when the patch is far from the origin.
+    let scale = lo
+        .into_iter()
+        .chain(hi)
+        .map(f64::abs)
+        .fold(geom::dist(lo, hi), f64::max);
+    (1e-11 * scale).min(1e-9)
+}
+
+/// The other end of the seam from (*u*, *v*), if it stands on one: a side where the surface
+/// closes (`spans`).
+fn across_seam(
+    (u0, u1, v0, v1): (f64, f64, f64, f64),
+    spans: (f64, f64),
+    (u, v): (f64, f64),
+) -> Option<(f64, f64)> {
+    let across = |x: f64, lo: f64, hi: f64, span: f64| {
+        (span.is_finite() && (x == lo || x == hi)).then_some(if x == lo { hi } else { lo })
+    };
+    match (across(u, u0, u1, spans.0), across(v, v0, v1, spans.1)) {
+        (Some(u), _) => Some((u, v)),
+        (None, Some(v)) => Some((u, v)),
+        (None, None) => None,
+    }
+}
+
 fn foot_by(
     surface: &Surface,
     spans: (f64, f64),
@@ -1321,15 +1575,7 @@ fn foot_by(
         (u, v) = across_crease(kinks, p, tangent, (u, v), parameters, partials);
     }
     let (u0, u1, v0, v1) = s.domain();
-    let across = |x: f64, lo: f64, hi: f64, span: f64| {
-        (span.is_finite() && (x == lo || x == hi)).then_some(if x == lo { hi } else { lo })
-    };
-    let other = match (across(u, u0, u1, spans.0), across(v, v0, v1, spans.1)) {
-        (Some(u), _) => Some((u, v)),
-        (None, Some(v)) => Some((u, v)),
-        (None, None) => None,
-    };
-    if let Some(retry) = other.and_then(|q| parameters(p, Some(q)))
+    if let Some(retry) = across_seam(s.domain(), spans, (u, v)).and_then(|q| parameters(p, Some(q)))
         && geom::dist(s.value(retry.0, retry.1), p) < geom::dist(s.value(u, v), p)
     {
         (u, v) = retry;
@@ -1365,8 +1611,29 @@ fn foot_by(
             (u, on_u) = (inverted.0, false);
         }
     }
+
+    // At a fold two sheets meet. Newton's determinant can round to zero
+    // with both partials nonzero, leaving the foot on either sheet or only
+    // halfway there. A smooth integrand can then give a wrong area (#815).
+    // Test rank before snapping, but allow refinement along a held side
+    // to bring the residual within tolerance.
+    let checked_foot = |u, v| {
+        let (q, su, sv) = partials(inverted.0, inverted.1);
+        let (uu, vv) = (geom::dot(su, su), geom::dot(sv, sv));
+        // Leave vanishing partials to the pole recovery in boundary_integral.
+        if uu > 1e-24 * vv && vv > 1e-24 * uu {
+            let normal = geom::cross(su, sv);
+            if geom::dot(normal, normal) <= 4. * f64::EPSILON * uu * vv {
+                let at = if (u, v) == inverted { q } else { s.value(u, v) };
+                if geom::dist(at, p) > stall_tolerance(s.control_bounds()) {
+                    STALLED_FOOT.set(true);
+                }
+            }
+        }
+        Some((u, v))
+    };
     if on_u == on_v {
-        return Some((u, v));
+        return checked_foot(u, v);
     }
     for _ in 0..50 {
         let (q, su, sv) = partials(u, v);
@@ -1382,7 +1649,62 @@ fn foot_by(
             break;
         }
     }
-    Some((u, v))
+    checked_foot(u, v)
+}
+
+/// A straight edge leaves a fold but the probe stayed at the endpoint or slid along its side (#790).
+/// On a single Bézier patch there are no interior knot lines to cross. Exclude
+/// the straight side the edge leaves into the patch, then bound the distance
+/// to each competing side from below by projecting its entire control polygon
+/// onto a unit normal to its chord. A residual-sized ball must miss all three.
+fn clear_of_other_sides(surface: &Surface, uv: (f64, f64), start: V3, target: V3) -> bool {
+    let Surface::Freeform { surface: s, .. } = surface else {
+        return false;
+    };
+    let (u, v) = (s.degree_u, s.degree_v);
+    let bezier = |k: &[f64], d| k.len() == 2 * (d + 1) && k[0] == k[d] && k[d + 1] == k[2 * d + 1];
+    if !bezier(&s.knots_u, u) || !bezier(&s.knots_v, v) {
+        return false;
+    }
+    let p = s.value(uv.0, uv.1);
+    let tolerance = stall_tolerance(s.control_bounds());
+    if geom::dist(p, start) > tolerance {
+        return false;
+    }
+    let margin = geom::dist(p, target) + tolerance;
+    let net = &s.control_points;
+    let mut leaving = false;
+    for (row, side, opposite, degree) in [
+        (true, 0, u, v),
+        (true, u, 0, v),
+        (false, 0, v, u),
+        (false, v, 0, u),
+    ] {
+        let control = |j: usize, i: usize| if row { net[j][i] } else { net[i][j] };
+        let at = |i| control(side, i);
+        let chord = geom::sub(at(degree), at(0));
+        let to = geom::sub(target, at(0));
+        let Some(axis) = geom::unit(geom::cross(chord, geom::cross(to, chord))) else {
+            return false;
+        };
+        let gap = |q| geom::dot(geom::sub(p, q), axis);
+        if (0..=degree).all(|i| gap(at(i)) > margin) {
+            continue;
+        }
+        // The line goes inward from this ruling, with the opposite ruling
+        // beyond the residual even in the direction of departure.
+        if leaving
+            || degree != 1
+            || geom::norm(geom::cross(geom::sub(p, at(0)), chord)) > tolerance * geom::norm(chord)
+            || gap(target) >= -tolerance
+            || net.iter().flatten().any(|&q| gap(q) > tolerance)
+            || !(0..=degree).all(|i| gap(control(opposite, i)) < -margin)
+        {
+            return false;
+        }
+        leaving = true;
+    }
+    leaving
 }
 
 /// The inversion `(u, v)` of a boundary point `p` whose edge runs along `tangent`, or the one
@@ -1621,6 +1943,32 @@ impl<'a> SurfaceInversion<'a> {
         }
     }
 
+    /// [`Self::parameters`], tried again from the other end of the seam (`spans`) when it stops
+    /// there: the search clamps at the end of the chart, short of a point beyond it. The other
+    /// end is kept only when it is nearer by more than *tolerance*, the file's own. A point
+    /// that close to the seam is on it, as near from either end as the file can say, and
+    /// neither round-off nor a seam curve drawn within tolerance may choose between them:
+    /// that scattered a whole ellipsoid's seam over both ends (#830).
+    pub(crate) fn past_seam(
+        &self,
+        spans: (f64, f64),
+        p: V3,
+        hint: Option<(f64, f64)>,
+        tolerance: f64,
+    ) -> Option<(f64, f64)> {
+        let q = self.parameters(p, hint)?;
+        let Some(s) = self.surface.chart() else {
+            return Some(q);
+        };
+        let gap = |q: (f64, f64)| geom::dist(s.value(q.0, q.1), p);
+        Some(
+            across_seam(s.domain(), spans, q)
+                .and_then(|other| self.parameters(p, Some(other)))
+                .filter(|&retry| gap(q) - gap(retry) > tolerance)
+                .unwrap_or(q),
+        )
+    }
+
     pub(crate) fn foot(
         &self,
         spans: (f64, f64),
@@ -1650,6 +1998,18 @@ impl<'a> SurfaceInversion<'a> {
             self.parameters(p, hint)
         })
     }
+}
+
+// Share the two trigonometric evaluations between the point and tangent.
+// Preserve the multiplication order and the frame's own coordinate sums.
+#[inline]
+fn cylinder_node(frame: &geom::Frame, radius: f64, u: f64, v: f64) -> (V3, V3, V3) {
+    let (c, s) = (u.cos(), u.sin());
+    (
+        frame.to_world([radius * c, radius * s, v]),
+        frame.dir_to_world([-radius * s, radius * c, 0.]),
+        frame.z,
+    )
 }
 
 /// The surface's point and first partials at (u, v).
@@ -1731,10 +2091,27 @@ fn uv_velocity(surface: &Surface, spans: (f64, f64), u: f64, v: f64, p: V3, c: V
         // discontinuous there (a knot of full multiplicity) is still this piece's.
         let (ua, ub) = ((u - hu).max(piece.0), (u + hu).min(piece.1 - 1e-3 * hu));
         let (va, vb) = ((v - hv).max(piece.2), (v + hv).min(piece.3 - 1e-3 * hv));
-        let (_, su_a, _) = point_and_partials(surface, ua, v);
-        let (_, su_b, _) = point_and_partials(surface, ub, v);
-        let (_, su_c, sv_c) = point_and_partials(surface, u, va);
-        let (_, su_d, sv_d) = point_and_partials(surface, u, vb);
+        // A rotated trim often leaves a nonzero foot-point residual.
+        // Plane partials are constant and cylinder partials depend only on u.
+        // Reuse them, keeping the differences and divisions even for a
+        // collapsed stencil (large parameters can round both ends together).
+        let invariant_v = matches!(surface, Surface::Plane { .. } | Surface::Cylinder { .. });
+        #[cfg(test)]
+        let invariant_v = invariant_v && !tests::GENERIC_NODES.get();
+        let (su_a, su_b, su_c, sv_c, su_d, sv_d) = if invariant_v {
+            let (a, b) = if matches!(surface, Surface::Plane { .. }) {
+                (su, su)
+            } else {
+                (surface.partials(ua, v).0, surface.partials(ub, v).0)
+            };
+            (a, b, su, sv, su, sv)
+        } else {
+            let (_, su_a, _) = point_and_partials(surface, ua, v);
+            let (_, su_b, _) = point_and_partials(surface, ub, v);
+            let (_, su_c, sv_c) = point_and_partials(surface, u, va);
+            let (_, su_d, sv_d) = point_and_partials(surface, u, vb);
+            (su_a, su_b, su_c, sv_c, su_d, sv_d)
+        };
         let along = |x: V3, y: V3, h: f64| geom::dot(r, geom::sub(y, x)) / h;
         a -= along(su_a, su_b, ub - ua);
         b -= along(su_c, su_d, vb - va);
@@ -2247,10 +2624,15 @@ impl Part {
     /// edge's 3D curve where the shell can be closed ([`Part::shell_closure`], #670), so that
     /// the volume does not depend on that point.
     pub fn shell_mass(&self, faces: &[usize]) -> Option<(f64, f64)> {
+        let mass = self.shell_gauge(faces)?;
+        (!faces.iter().any(|&f| self.overlap_refused(f))).then_some(mass)
+    }
+
+    pub(crate) fn shell_gauge(&self, faces: &[usize]) -> Option<(f64, f64)> {
         if self.offset_gap(faces) {
             return None;
         }
-        let (volume, area) = self.shell_mass_by(faces, |face| self.face_terms(face))?;
+        let (volume, area) = self.shell_mass_by(faces, |face| self.net_face_terms(face))?;
         let Some(closure) = self.shell_closure(faces) else {
             return Some((volume, area));
         };
@@ -2318,12 +2700,50 @@ impl Part {
         self.face_terms(face).map(|m| [m[0], m[1]])
     }
 
+    /// Did a proven hole overlap withhold this face's public mass? A projected
+    /// candidate alone may be a material island. Consult the published attempt.
+    #[doc(hidden)]
+    pub fn face_has_hole_overlap(&self, face: usize) -> bool {
+        if self.boundary_policy == BoundaryPolicy::Recognition {
+            return self.overlap_refusals.binary_search(&face).is_ok();
+        }
+        let fc = &self.faces[face];
+        if fc.loops.len() < 2 || !matches!(fc.surface, Surface::Plane { .. }) {
+            return false;
+        }
+        let cache = &self.cache[face];
+        *cache.overlap.get_or_init(|| {
+            if self.raw_face_terms(face).is_none() {
+                return false;
+            }
+            let Some((outer, holes)) = cache.sides.get().and_then(|r| r.holes.as_deref()) else {
+                return false;
+            };
+            let boundary = self.measured_boundary(face);
+            let proof = if holes.len() + 1 == fc.loops.len() {
+                self.candidate_overlap(face, boundary)
+            } else {
+                self.planar_overlap(face, boundary, *outer, holes)
+            };
+            proof == Some(true)
+        })
+    }
+
+    fn overlap_refused(&self, face: usize) -> bool {
+        self.boundary_policy == BoundaryPolicy::Master && self.face_has_hole_overlap(face)
+    }
+
+    pub(crate) fn net_face_terms(&self, face: usize) -> Option<[f64; 5]> {
+        let terms = self.raw_face_terms(face)?;
+        (!self.net_refused(face)).then_some(terms)
+    }
+
     /// The face's area, the flux of the position vector through it and its area vector ∬ n dA,
     /// along the surface's natural normal; `None` where the side net refuses the face
     /// ([`Part::net_refusal`]).
     fn face_terms(&self, face: usize) -> Option<[f64; 5]> {
-        let terms = self.raw_face_terms(face)?;
-        (!self.net_refused(face)).then_some(terms)
+        let terms = self.net_face_terms(face)?;
+        (!self.overlap_refused(face)).then_some(terms)
     }
 
     /// [`Part::face_terms`] as integrated, before the side net: for the integrations and the
@@ -2347,13 +2767,40 @@ impl Part {
             .terms
     }
 
+    // Coincident ends or zero signed area alone do not prove a point.
+    fn point_loop(&self, lp: &crate::brep::Loop, trim: Option<&DeclaredBoundary>) -> bool {
+        let Some(&(first, _)) = lp.edges.first() else {
+            return lp.vertex.is_some();
+        };
+        let p = self.edges[first].start;
+        lp.edges.iter().all(|&(e, _)| {
+            let edge = &self.edges[e];
+            if edge.start != p || edge.end != p || trim.is_some_and(|b| b.edges.contains_key(&e)) {
+                return false;
+            }
+            match &edge.curve {
+                Curve::Line { .. } => true,
+                Curve::Nurbs(c) => c.control_points().iter().all(|&q| q == p),
+                _ => false,
+            }
+        })
+    }
+
     /// The face's mass as `integrate` publishes it, keeping the directions its loops took
     /// for the side net ([`Part::net_refusal`]).
     fn publish_face_mass(&self, face: usize, integrate: impl FnOnce() -> FaceMass) -> FaceMass {
+        let fc = &self.faces[face];
+        if matches!(fc.surface, Surface::Plane { .. })
+            && !fc.loops.is_empty()
+            && fc.loops.iter().all(|lp| self.point_loop(lp, None))
+            && self.declared_boundary(face).is_none()
+        {
+            return FaceMass::legacy(Some([0.; 5]));
+        }
         // Both standalone and shared moment queries finish all ordinary mass
         // attempts here. Only a refusal can select the rectangle fallback.
         let (mass, recorded) = net::recording(face, || {
-            let mass = integrate();
+            let mass = watch_feet(integrate);
             if mass.terms.is_none()
                 && !work_exhausted()
                 && let Some((region, dir)) = self
@@ -2518,16 +2965,18 @@ impl Part {
         });
         choice.terms?;
         if choice.method == BoundaryMethod::CertifiedPatch
-            && let Some(sum) = self.integrate_preferred_face(
-                face,
-                |p, su, sv| {
-                    let y = f(p, su, sv);
-                    std::array::from_fn(|k| y[k])
-                },
-                Components::Prefix(M),
-                false,
-                None,
-            )
+            && let Some(sum) = refuse_on_stall(|| {
+                self.integrate_preferred_face(
+                    face,
+                    |p, su, sv| {
+                        let y = f(p, su, sv);
+                        std::array::from_fn(|k| y[k])
+                    },
+                    Components::Prefix(M),
+                    false,
+                    None,
+                )
+            })
         {
             return Some(sum);
         }
@@ -2596,12 +3045,39 @@ impl Part {
         observed: &mut Option<FaceMass>,
         remember: bool,
     ) -> Option<[f64; N]> {
+        refuse_on_stall(|| {
+            self.integrate_boundary_watched(
+                face,
+                boundary,
+                local_surface,
+                f,
+                rule,
+                observed,
+                remember,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_boundary_watched<const N: usize>(
+        &self,
+        face: usize,
+        boundary: Option<&DeclaredBoundary>,
+        local_surface: Option<&Surface>,
+        f: impl Fn(V3, V3, V3) -> [f64; N],
+        rule: IntegralRule,
+        observed: &mut Option<FaceMass>,
+        remember: bool,
+    ) -> Option<[f64; N]> {
         // A moment query can arrive first, or request a translated carrier.
-        // In both cases reuse the rectangle selected by canonical mass.
-        if let Some(BoundaryMethod::Rectangle(region)) =
-            self.cache[face].mass.get().map(|m| m.method)
-        {
-            return region.integrate(local_surface.unwrap_or(&self.faces[face].surface), f);
+        // Reuse a proven point boundary or rectangle selected by canonical mass.
+        if let Some(mass) = self.cache[face].mass.get() {
+            if mass.terms == Some([0.; 5]) {
+                return Some([0.; N]);
+            }
+            if let BoundaryMethod::Rectangle(region) = mass.method {
+                return region.integrate(local_surface.unwrap_or(&self.faces[face].surface), f);
+            }
         }
         if let Some(surface) = self.closed_spline(face) {
             net::record_geometric(face);
@@ -2947,9 +3423,24 @@ impl Part {
         // either way on round-off; along a loop's two pole lines they run opposite ways, so they
         // cancel, and the loop is counted without them. Any other loop is counted as it was.
         let ends = collapsed_ends(surface);
-        let winding = |lp: &UvLoop, along_u: bool, span: f64, threshold: f64| {
+        // A line inside the domain that collapses to a point where the face's domain ends there
+        // (a revolved profile touching its axis at a knot) serves as a side collapsed to a
+        // point does: the inner integral starting from it vanishes along it, so the loop's step
+        // along it adds nothing (from elsewhere, that step carried the whole face, and left its
+        // panels unresolved at round-off, 561f's face 5).
+        let lines = pole_lines(surface);
+        let winding = |i: usize, along_u: bool, span: f64, threshold: f64| {
+            let lp = &uv[i];
             let pick = |p: &(f64, f64)| if along_u { p.0 } else { p.1 };
             if span.is_finite() {
+                // Without its neighbours' word for the loop's sense, no step along a pole is
+                // lifted the face's way ([`Self::pole_steps`]), and the walk would cross the
+                // pole on an arbitrary parameter.
+                if pole_to_pole(surface, spans, &lines, lp, along_u)
+                    && self.loop_corroborated(face, i)
+                {
+                    return false;
+                }
                 let poles = if along_u { ends.1 } else { ends.0 };
                 let on_pole = |p: &(f64, f64)| {
                     let across = if along_u { p.1 } else { p.0 };
@@ -3010,18 +3501,18 @@ impl Part {
                 .is_some_and(|(a, b)| (pick(b) - pick(a)).abs() > threshold)
         };
         let half = |range: (f64, f64)| 0.5 * (range.1 - range.0);
-        let along_v = uv.iter().any(|lp| {
+        let along_v = (0..uv.len()).any(|i| {
             if pu {
-                lp.winds_u
+                uv[i].winds_u
             } else {
-                winding(lp, true, spans.0, half(domain.u_range()))
+                winding(i, true, spans.0, half(domain.u_range()))
             }
         });
-        let winds_v = |lp: &UvLoop| {
-            lp.winds_v || (spans.1.is_finite() && winding(lp, false, spans.1, f64::INFINITY))
+        let winds_v = |i: usize| {
+            uv[i].winds_v || (spans.1.is_finite() && winding(i, false, spans.1, f64::INFINITY))
         };
         let far_v = if pv { 1.0 } else { half(domain.v_range()) };
-        if along_v && uv.iter().any(|lp| winding(lp, false, spans.1, far_v)) {
+        if along_v && (0..uv.len()).any(|i| winding(i, false, spans.1, far_v)) {
             return None;
         }
         // The cheaper form reads no loop that winds round a surface closed in u (its parameters
@@ -3082,10 +3573,14 @@ impl Part {
         // On an open patch there is no need to recover the domain and
         // check for wrapping at every inner Gauss node.
         let wrap = spans.0.is_finite() || spans.1.is_finite();
-        let evaluate = |u: f64, v: f64, active: &Evaluator<'_>| {
+        let charge = || {
             #[cfg(test)]
             INTEGRAND_EVALUATIONS.with(|n| n.set(n.get() + 1));
-            spend_work()?;
+            spend_work()
+        };
+        let density = &f;
+        let evaluate = |u: f64, v: f64, active: &Evaluator<'_>| {
+            charge()?;
             let (u, v) = if wrap {
                 wrap_closed(surface, spans, (u, v))
             } else {
@@ -3098,7 +3593,12 @@ impl Part {
             Some((f(p, su, sv), geom::cross(su, sv), denominator))
         };
         let f = |u, v| Some(evaluate(u, v, &evaluator)?.0);
-        let first = (0..fc.loops.len()).find(|&i| fc.loops[i].vertex.is_none())?;
+        let plane = matches!(surface, Surface::Plane { .. });
+        let loops: Vec<_> = (0..fc.loops.len())
+            .filter(|&i| fc.loops[i].vertex.is_none())
+            .filter(|&i| !plane || !self.point_loop(&fc.loops[i], boundary))
+            .collect();
+        let first = *loops.first()?;
         let start = uv[first].points.first().copied()?;
         let start = (start.0 + shifts[first].0, start.1 + shifts[first].1);
         // Where a B-spline side collapses to a point, the parameter along it is undetermined
@@ -3148,11 +3648,11 @@ impl Part {
                         let wound = if pu {
                             lp.winds_u
                         } else {
-                            winding(lp, true, spans.0, half(domain.u_range()))
+                            winding(i, true, spans.0, half(domain.u_range()))
                         };
                         wound.then(|| (i, travel(lp, |p| p.0, spans.0)))
                     } else {
-                        winds_v(lp).then(|| (i, travel(lp, |p| p.1, spans.1)))
+                        winds_v(i).then(|| (i, travel(lp, |p| p.1, spans.1)))
                     }
                 })
                 .collect();
@@ -3185,12 +3685,6 @@ impl Part {
             None
         };
         let (pole, round_loop) = (pole.map(|p| p.0), pole.map(|p| p.1));
-        // A line inside the domain that collapses to a point where the face's domain ends there
-        // (a revolved profile touching its axis at a knot) serves as a side collapsed to a
-        // point does: the inner integral starting from it vanishes along it, so the loop's step
-        // along it adds nothing (from elsewhere, that step carried the whole face, and left its
-        // panels unresolved at round-off, 561f's face 5).
-        let lines = collapsed_lines(surface);
         if swapped && !lines.is_empty() {
             return None;
         }
@@ -3437,6 +3931,9 @@ impl Part {
                 && weight.abs() * other_extent <= NEGLIGIBLE_MOTION * other.abs() * weight_extent
         };
         let split_errors = std::cell::Cell::new(0.);
+        let fixed_v = !along_v;
+        #[cfg(test)]
+        let fixed_v = fixed_v && !tests::GENERIC_NODES.get();
         let term = |u: f64, v: f64, du: f64, dv: f64, outer_weight: f64| {
             if let Some((unresolved, split)) = cheaper {
                 if negligible(du, dv, cheap_spans, true) {
@@ -3553,14 +4050,29 @@ impl Part {
                     split_errors.set(split_errors.get() + scale * error);
                 }
                 sum
+            } else if fixed_v && let Surface::Plane { frame } = evaluation_surface {
+                // Rotation can leave a tiny nonzero dv on a horizontal trim.
+                // Keep every weighted node. Resolve the surface once per line
+                // and use exactly the operations of Surface::value and partials.
+                #[cfg(test)]
+                tests::ANALYTIC_LINES.set(tests::ANALYTIC_LINES.get() + 1);
+                integrate(&cuts, |s| {
+                    charge()?;
+                    Some(density(frame.to_world([s, v, 0.]), frame.x, frame.y))
+                })?
+            } else if fixed_v && let Surface::Cylinder { frame, radius } = evaluation_surface {
+                #[cfg(test)]
+                tests::ANALYTIC_LINES.set(tests::ANALYTIC_LINES.get() + 1);
+                integrate(&cuts, |s| {
+                    charge()?;
+                    let (p, su, sv) = cylinder_node(frame, *radius, s, v);
+                    Some(density(p, su, sv))
+                })?
             } else {
                 integrate(&cuts, primitive)?
             };
             Some(y.map(|y| weight * y))
         };
-        let loops: Vec<usize> = (0..fc.loops.len())
-            .filter(|&i| fc.loops[i].vertex.is_none())
-            .collect();
         let cut_cache = (matches!(
             surface,
             Surface::Freeform {
@@ -3595,8 +4107,20 @@ impl Part {
             .iter()
             .map(|steps| steps.iter().flatten().any(|step| step.sided))
             .collect();
+        // Keep the usual outer-minus-holes reading unless it fails and
+        // strictly separated loops prove a different nesting (#792).
+        let sweeps = || loops.iter().zip(&passes).map(|(&i, (p, _))| (i, p.3));
+        let holes = if plane && loops.len() >= 3 && self.needs_parity(face, outer, sweeps()) {
+            self.planar_holes(face, boundary, &loops)
+                .filter(|h| !h[outer] && loops.iter().any(|&i| i != outer && !h[i]))
+        } else {
+            None
+        };
         let direction = |i: usize, winding: bool, swept: f64| {
-            if round_loop == Some(i) {
+            if let Some(holes) = &holes {
+                let sign = if holes[i] { -1. } else { 1. };
+                Some(sign * swept.signum())
+            } else if round_loop == Some(i) {
                 Some(sense)
             } else if round_loop.is_some() {
                 (swept != 0.0 && -swept.signum() == sense).then_some(sense)
@@ -3605,8 +4129,28 @@ impl Part {
             } else if stepped[i] {
                 self.direction_on(face, boundary, i, Some(swept))
                     .filter(|&d| d == sense)
+            } else if plane && !winding {
+                // Reuse this placement instead of rebuilding all boxes for each bore.
+                Some(Self::swept_direction(i == outer, swept))
             } else {
                 self.direction_on(face, boundary, i, (!winding).then_some(swept))
+            }
+        };
+        // Record the reading. Raw integration, including import repair, never
+        // needs to decide whether the subtracted regions overlap.
+        let mut check = plane
+            && loops.len() > 1
+            && holes.is_none()
+            && self.boundary_policy == BoundaryPolicy::Master;
+        let mut subtracted = Vec::new();
+        let mut record = |i, dir, area| {
+            net::record_direction(face, i, dir);
+            if check && i != outer && dir * area < 0. {
+                subtracted.push(i);
+            }
+            if check && Some(&i) == loops.last() {
+                check = false;
+                net::record_holes(face, outer, std::mem::take(&mut subtracted));
             }
         };
         // Canonical mass validity uses its own errors, floor, refinement and loop sense,
@@ -3639,9 +4183,9 @@ impl Part {
                 } else {
                     (panel.0, panel.3)
                 };
-                let winding = winding_u || winds_v(&uv[i]);
+                let winding = winding_u || winds_v(i);
                 let direction = direction(i, winding, swept)?;
-                net::record_direction(face, i, direction);
+                record(i, direction, sum[area_index]);
                 for k in 0..5 {
                     mass[k] += direction * sum[indices[k]];
                 }
@@ -3702,9 +4246,9 @@ impl Part {
                 swept = refined.3;
             }
             // A loop that winds round either parameter has no signed area to read.
-            let winding = winding_u || winds_v(&uv[i]);
+            let winding = winding_u || winds_v(i);
             let direction = direction(i, winding, swept)?;
-            net::record_direction(face, i, direction);
+            record(i, direction, sum[area_index]);
             for k in 0..N {
                 total[k] += direction * sum[k];
             }
@@ -3928,7 +4472,7 @@ impl Part {
             .collect();
         // A loop that comes to the same line twice touches the pole in separate sectors (a
         // bow: two lunes of one face), and a step between them does not border the face: the
-        // rule above does not hold there, and the loop's turns are left to the walk.
+        // rule above does not hold for every step.
         let lines_stepped: Vec<usize> = steps.iter().flatten().map(|&(line, _)| line).collect();
         let twice =
             (1..lines_stepped.len()).any(|j| lines_stepped[..j].contains(&lines_stepped[j]));
@@ -3946,12 +4490,18 @@ impl Part {
                 return None;
             }
         }
+        let cut = if twice {
+            PoleStep::bow_cut(&steps)
+        } else {
+            None
+        };
         Some(
             steps
                 .into_iter()
-                .map(|step| {
+                .enumerate()
+                .map(|(k, step)| {
                     step.map(|(_, step)| PoleStep {
-                        sided: step.sided && !twice,
+                        sided: !twice || cut == Some(k),
                         ..step
                     })
                 })
@@ -4571,14 +5121,37 @@ impl Part {
                     let sides = [k.checked_sub(1), (k + 1 < cuts.len()).then_some(k + 1)];
                     for j in sides.into_iter().flatten() {
                         let inner = cuts[k] + x * (cuts[j] - cuts[k]);
-                        if let Some(i) = at(inner, here.1)
-                            && held(here.1) != held(i.1)
-                        {
+                        let already_stalled = STALLED_FOOT.get();
+                        let Some(i) = at(inner, here.1) else { continue };
+                        if held(here.1) != held(i.1) {
                             let t = corner(i, cuts[k]);
                             // (A turn within round-off of the cut is the cut's own.)
                             if (t - cuts[k]).abs() > 1e-7 * (cuts[j] - cuts[k]).abs() {
                                 more.push(t);
                             }
+                        } else if !already_stalled
+                            && STALLED_FOOT.get()
+                            && trim.is_none()
+                            && matches!(curve, Curve::Line { .. })
+                            // The inversion can stay at the endpoint, or slide
+                            // along its straight side during held-side refinement.
+                            // In both cases prove clearance from the endpoint.
+                            && match held(i.1) {
+                                (false, false, _, _) => i.1 == here.1,
+                                (true, false, _, _) => i.1.0 == here.1.0,
+                                (false, true, _, _) => i.1.1 == here.1.1,
+                                _ => false,
+                            }
+                            && clear_of_other_sides(
+                                surface,
+                                here.1,
+                                curve.value(here.0),
+                                curve.value(inner),
+                            )
+                        {
+                            // Only this probe stalled. It supplied neither a node
+                            // nor a cut, and the no-turn decision is robust.
+                            STALLED_FOOT.set(false);
                         }
                     }
                 }
@@ -4866,6 +5439,10 @@ impl Part {
         })
     }
 
+    fn swept_direction(outer: bool, swept: f64) -> f64 {
+        if outer == (swept > 0.) { 1. } else { -1. }
+    }
+
     fn direction_on(
         &self,
         face: usize,
@@ -4890,12 +5467,7 @@ impl Part {
     ) -> Option<f64> {
         if let Some(swept) = swept {
             let (outer, _) = self.place_loops(face, boundary)?;
-            let anticlockwise = if swept > 0.0 { 1.0 } else { -1.0 };
-            return Some(if i == outer {
-                anticlockwise
-            } else {
-                -anticlockwise
-            });
+            return Some(Self::swept_direction(i == outer, swept));
         }
         let fc = &self.faces[face];
         let surface = &fc.surface;
@@ -5061,7 +5633,7 @@ impl Part {
     /// folded projection cancel. Used to measure a skin's adjoining edge-treatment strips.
     pub fn face_projected_moments(&self, face: usize, direction: V3) -> Option<(f64, V3)> {
         let projected = self.ungated_projected_moments(face, direction)?;
-        (!self.net_refused(face)).then_some(projected)
+        (!self.net_refused(face) && !self.overlap_refused(face)).then_some(projected)
     }
 
     fn ungated_projected_moments(&self, face: usize, direction: V3) -> Option<(f64, V3)> {
@@ -5105,7 +5677,7 @@ impl Part {
     pub fn face_moments(&self, face: usize) -> Option<FaceMoments> {
         // Integrated first: the moments publish the face's mass, whose sides the net reads.
         let moments = self.ungated_face_moments(face)?;
-        (!self.net_refused(face)).then_some(moments)
+        (!self.net_refused(face) && !self.overlap_refused(face)).then_some(moments)
     }
 
     fn ungated_face_moments(&self, face: usize) -> Option<FaceMoments> {
@@ -5383,7 +5955,7 @@ impl Part {
             .solids
             .iter()
             .flat_map(|solid| &solid.faces)
-            .any(|&face| self.net_refused(face))
+            .any(|&face| self.net_refused(face) || self.overlap_refused(face))
             && !(0..self.solids.len()).any(|solid| self.solid_volume_refused(solid)))
         .then_some(centroid)
     }
@@ -5591,8 +6163,9 @@ impl Part {
         let components = Components::Prefix(N);
         let method = self.cache[face].mass.get()?.method;
         if method == BoundaryMethod::CertifiedPatch
-            && let Some(sum) =
+            && let Some(sum) = refuse_on_stall(|| {
                 self.integrate_preferred_face(face, &density, components, false, local_surface)
+            })
         {
             return Some(sum);
         }
@@ -6422,6 +6995,469 @@ mod tests {
         }
     }
 
+    fn plane_face(mut e: Entities, loops: &[usize]) -> Part {
+        // Put the non-axial circle tangency at the chart origin.
+        let p = e.point([1.8, 2.4, 5.]);
+        let frame = e.add(format!("AXIS2_PLACEMENT_3D('',#{p},$,$)"));
+        let plane = e.add(format!("PLANE('',#{frame})"));
+        let bounds = loops
+            .iter()
+            .map(|l| {
+                let b = e.add(format!("FACE_BOUND('',#{l},.T.)"));
+                format!("#{b}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let f = e.add(format!("ADVANCED_FACE('',({bounds}),#{plane},.T.)"));
+        crate::step::read_step(e.finish(f).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn planar_point_loop_has_zero_mass() {
+        for kind in ["spline", "line", "vertex", "out and back"] {
+            let mut e = Entities::new();
+            let p = [2., 1., 5.];
+            let v = e.vertex(p);
+            let lp = if kind == "vertex" {
+                e.add(format!("VERTEX_LOOP('',#{v})"))
+            } else {
+                let c = if kind == "line" {
+                    e.line(p, [1., 0., 0.])
+                } else {
+                    let a = e.point(p);
+                    let b = if kind == "spline" {
+                        a
+                    } else {
+                        e.point([3., 1., 5.])
+                    };
+                    e.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,(#{a},#{b},#{a}),.UNSPECIFIED.,.T.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)"))
+                };
+                let edge = e.edge(v, v, c, true);
+                e.add(format!("EDGE_LOOP('',(#{edge}))"))
+            };
+            let part = plane_face(e, &[lp]);
+            if kind == "out and back" {
+                assert_eq!(part.face_mass(0), None);
+            } else {
+                assert_eq!(part.face_mass(0), Some([0., 0.]), "{kind}");
+            }
+        }
+    }
+
+    fn planar_bands(offset: [f64; 2], reverse: bool, rim_is_hole: bool) -> Part {
+        let mut e = Entities::new();
+        let mut square = |r: f64, hole: bool| {
+            let mut points = [[-r, -r, 5.], [r, -r, 5.], [r, r, 5.], [-r, r, 5.]];
+            if reverse != hole {
+                points.reverse();
+            }
+            let vertices = points.map(|p| e.vertex(p));
+            let edges = (0..4)
+                .map(|i| {
+                    let j = (i + 1) % 4;
+                    let line = e.line(points[i], geom::sub(points[j], points[i]));
+                    let edge = e.edge(vertices[i], vertices[j], line, true);
+                    format!("#{edge}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            e.add(format!("EDGE_LOOP('',({edges}))"))
+        };
+        let outer = square(9., false);
+        let inner = square(6., true);
+        let mut circle = |[x, y]: [f64; 2], r: f64, hole: bool| {
+            let p = e.point([x, y, 5.]);
+            let frame = e.add(format!("AXIS2_PLACEMENT_3D('',#{p},$,$)"));
+            let c = e.add(format!("CIRCLE('',#{frame},{r:?})"));
+            let v = e.vertex([x + r, y, 5.]);
+            let edge = e.edge(v, v, c, reverse == hole);
+            e.add(format!("EDGE_LOOP('',(#{edge}))"))
+        };
+        let bore = circle(offset, 1., true);
+        let rim = circle([0., 0.], 3., rim_is_hole);
+        plane_face(e, &[bore, outer, rim, inner])
+    }
+
+    #[test]
+    fn planar_loop_directions_distinguish_islands_from_holes() {
+        use std::f64::consts::PI;
+        for reverse_face in [false, true] {
+            let area = |mut part: Part| {
+                if reverse_face {
+                    part.reverse_faces(&[0], true);
+                }
+                part.face_mass(0).map(|m| m[0])
+            };
+            // Only the radius-3 rim changes direction. It bounds either a
+            // material island around the bore or another subtracted hole.
+            let island = planar_bands([0., 0.], false, false);
+            let hole = planar_bands([0., 0.], false, true);
+            assert!((area(island).unwrap() - (180. + 8. * PI)).abs() < 1e-11);
+            assert!(area(hole).is_none());
+
+            // Neighbouring walls let the side net read the reversed outer
+            // wire. The two caps have opposite face senses and wire directions.
+            let flip_outer = |profile: Part| {
+                let mut plate =
+                    crate::sweep::extrude_face(&profile, 0, [0.; 3], [0., 0., 1.]).unwrap();
+                let cap = usize::from(!reverse_face);
+                let outer = plate.outer_loop(cap).unwrap();
+                let edges = &mut plate.faces[cap].loops[outer].edges;
+                edges.reverse();
+                for (_, forward) in edges {
+                    *forward = !*forward;
+                }
+                plate.fresh_copy().face_mass(cap).unwrap()[0]
+            };
+            let plate = circular_plate(5., &[[0., 0.], [3., 0.]]);
+            assert!((flip_outer(plate) - 23. * PI).abs() < 1e-11);
+            for first in [false, true] {
+                assert!((flip_outer(review_square("corner", first)) - 288.).abs() < 1e-11);
+            }
+        }
+    }
+
+    #[test]
+    fn planar_bands_use_nesting_parity() {
+        let area = 18. * 18. - 12. * 12. + 8. * std::f64::consts::PI;
+        for reverse in [false, true] {
+            let part = planar_bands([0., 0.], reverse, false);
+            if reverse {
+                assert!((part.face_moments(0).unwrap().area - area).abs() < 1e-11);
+            }
+            let [a, flux] = part.face_mass(0).unwrap();
+            assert!((a - area).abs() < 1e-11, "{a} vs {area}");
+            assert!((flux - 5. * area).abs() < 1e-10);
+        }
+        // A gap much smaller than the sampling tolerance is still a gap.
+        let near = planar_bands([1.2, 1.6 - 1e-7], false, false);
+        assert!((near.face_mass(0).unwrap()[0] - area).abs() < 1e-11);
+    }
+
+    #[test]
+    fn planar_bands_refuse_opposing_loop_senses_at_contact() {
+        // The unit circle crosses or touches the rim or the inner square.
+        for offset in [[2.5, 0.], [1.2, 1.6], [5., 0.], [5.5, 0.]] {
+            assert_eq!(
+                planar_bands(offset, false, false).face_mass(0),
+                None,
+                "{offset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn planar_bands_refuse_overlapping_holes() {
+        // With the rim subtracted too, even concentric circles double-count holes.
+        let offsets = [[2.5, 0.], [1.2, 1.6], [5., 0.], [5.5, 0.], [0., 0.]];
+        for reverse in [false, true] {
+            assert_eq!(
+                offsets.map(|offset| planar_bands(offset, reverse, true).face_mass(0)),
+                [None; 5]
+            );
+        }
+    }
+
+    fn circular_plate(radius: f64, bores: &[[f64; 2]]) -> Part {
+        let mut e = Entities::new();
+        let mut circle = |[x, y]: [f64; 2], r: f64, outer| {
+            let p = e.point([x, y, 5.]);
+            let frame = e.add(format!("AXIS2_PLACEMENT_3D('',#{p},$,$)"));
+            let c = e.add(format!("CIRCLE('',#{frame},{r:?})"));
+            let v = e.vertex([x + r, y, 5.]);
+            let edge = e.edge(v, v, c, outer);
+            e.add(format!("EDGE_LOOP('',(#{edge}))"))
+        };
+        let mut loops = vec![circle([0., 0.], radius, true)];
+        loops.extend(bores.iter().map(|&p| circle(p, 1., false)));
+        plane_face(e, &loops)
+    }
+
+    #[test]
+    fn planar_plate_keeps_tangent_holes() {
+        let measure = |x, uncertainty| {
+            let part = circular_plate(5., &[[0., 0.], [x, 0.]]).with_file_pcurves(
+                Default::default(),
+                Default::default(),
+                (1., 1.),
+                uncertainty,
+            );
+            let (mass, work) = count_integration_work(|| part.face_mass(0));
+            assert!((mass.unwrap()[0] - 23. * std::f64::consts::PI).abs() < 1e-11);
+            work
+        };
+        let separated = measure(3., None);
+        // External tangency, internal tangency to the rim, then penetration
+        // smaller than the declared uncertainty.
+        for (x, uncertainty) in [(2., None), (4., None), (1.9995, Some(0.001))] {
+            assert!(measure(x, uncertainty) <= separated + separated / 100);
+        }
+    }
+
+    #[test]
+    fn planar_overlap_only_separates_recognition_when_needed() {
+        let island = planar_bands([0., 0.], false, false);
+        assert_eq!(island.candidate_overlap(0, None), Some(true));
+        assert!(!island.face_has_hole_overlap(0));
+        assert!(!island.recognition_part().face_has_hole_overlap(0));
+        let clear = circular_plate(5., &[[0., 0.], [3., 0.]]);
+        assert!(std::ptr::eq(clear.recognition_part(), &clear));
+        let part = circular_plate(5., &[[0., 0.], [1.5, 0.]]);
+        assert!(part.measure_trims.is_empty());
+        assert!(part.recognition_part().face_has_hole_overlap(0));
+        assert!(part.face_has_hole_overlap(0));
+        assert!(part.face_mass(0).is_none());
+        let gauge = part.recognition_part().face_mass(0).unwrap()[0];
+        assert!((gauge - 23. * std::f64::consts::PI).abs() < 1e-11);
+        let owned = part.into_recognition_part();
+        assert!(owned.face_has_hole_overlap(0));
+        assert!(owned.face_mass(0).is_some());
+        let limited = circular_plate(5., &[[0., 0.], [1.5, 0.]]).with_integration_budget(1);
+        assert!(!limited.face_has_hole_overlap(0));
+        assert!(!limited.recognition_part().face_has_hole_overlap(0));
+    }
+
+    #[test]
+    fn planar_overlap_allowance_counts_spline_spans() {
+        // The same 37 spline edges on two concentric square loops, 1e-6 apart.
+        // The extra knots change only the work, not the shape.
+        for spans in [2, 64] {
+            let mut e = Entities::new();
+            let mut square = |r: f64, counts: [usize; 4]| {
+                let mut corners = [[-r, -r, 5.], [r, -r, 5.], [r, r, 5.], [-r, r, 5.]];
+                if r < 256. {
+                    corners.reverse();
+                }
+                let mut edges = Vec::new();
+                let start = e.vertex(corners[0]);
+                let mut from = start;
+                for (i, count) in counts.into_iter().enumerate() {
+                    let a = corners[i];
+                    let b = corners[(i + 1) % 4];
+                    let at = |k: usize| {
+                        geom::add(
+                            a,
+                            geom::scale(geom::sub(b, a), k as f64 / (count * spans) as f64),
+                        )
+                    };
+                    for j in 0..count {
+                        let to = if i == 3 && j + 1 == count {
+                            start
+                        } else {
+                            e.vertex(at((j + 1) * spans))
+                        };
+                        let poles: Vec<_> = (j * spans..=(j + 1) * spans)
+                            .map(|k| e.point(at(k)))
+                            .collect();
+                        let curve = e.polyline(&poles);
+                        edges.push(format!("#{}", e.edge(from, to, curve, true)));
+                        from = to;
+                    }
+                }
+                e.add(format!("EDGE_LOOP('',({}))", edges.join(",")))
+            };
+            let loops = [
+                square(256., [5, 5, 5, 4]),
+                square(256. - 1e-6, [5, 5, 4, 4]),
+            ];
+            let part = plane_face(e, &loops);
+            assert_eq!(
+                part.candidate_overlap(0, None),
+                (spans == 2).then_some(false)
+            );
+            assert!(!part.face_has_hole_overlap(0));
+            assert!(
+                part.face_mass(0).is_some(),
+                "{spans} {:?}",
+                part.net_refusal(0)
+            );
+        }
+    }
+
+    // Known misses, in mm. These are observations on 91117a10, not expected areas.
+    // * 64 splits per piece: cut a notch x=[.04,.06], y=[8,9] from the top
+    //   of [-9,9]². A rectangular hole [-8,8] × [7,9] shifted down 1e-6
+    //   crosses it. Near-contact along the top exhausts the splits before
+    //   a probe lands in the notch. Main gives 291.98.
+    // * Long coincident stretch: omit that shift. The shared edge hides the
+    //   same crossing between probes. Main again gives 291.98.
+    // * Overall allowance: concentric squares of sides 512 and 256, each
+    //   split into 256 lines per side, spend all 2^20 visits on two loops
+    //   alone (main 196608). Add [126,130] × [-2,2] last and its crossing
+    //   of the inner square goes unchecked. Main gives 196592.
+    //   Even 37 spline edges can run out: the close square loops above
+    //   have 19 and 18 edges with 64 straight spans each.
+    // * Thin coincidence: in [-9,9]² subtract two identical Ls along the
+    //   left and bottom of [-3,3]², each 3e-6 wide. The box centre and
+    //   offset probes miss their shared interior. Main gives 323.999928000018.
+    #[test]
+    fn planar_plate_refuses_narrow_crossing() {
+        // Two unit bores overlap by 0.01 at 11.25 degrees, between the
+        // quarter-arc samples. Main gives 23π (72.25663103256522).
+        let (s, c) = (std::f64::consts::PI / 16.).sin_cos();
+        let part = circular_plate(5., &[[0., 0.], [1.99 * c, 1.99 * s]]);
+        assert_eq!(part.face_mass(0), None);
+        for d in [2., 1.9995] {
+            let near = circular_plate(5., &[[0., 0.], [d * c, d * s]]).with_file_pcurves(
+                Default::default(),
+                Default::default(),
+                (1., 1.),
+                Some(0.001),
+            );
+            assert!((near.face_mass(0).unwrap()[0] - 23. * std::f64::consts::PI).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn planar_square_refuses_coincident_notches() {
+        // The centre of the two identical L-shaped holes' box is outside
+        // both. Main subtracts both areas and gives 324 - 2 × 20 = 284.
+        assert_eq!(review_square("double_l", false).face_mass(0), None);
+    }
+
+    #[test]
+    fn planar_plate_refuses_overlapping_holes() {
+        // The diagonal crossing misses all four quarter-arc endpoints.
+        for centre in [[1.5, 0.], [1.4, 1.4], [0., 0.]] {
+            assert_eq!(circular_plate(5., &[[0., 0.], centre]).face_mass(0), None);
+        }
+        assert_eq!(circular_plate(5., &[[7., 0.]]).face_mass(0), None);
+    }
+
+    #[test]
+    fn planar_spool_holes_share_vertices_with_the_central_bore() {
+        use std::f64::consts::{PI, TAU};
+        let mut e = Entities::new();
+        let polar = |r: f64, i: usize, n: usize| {
+            let (s, c) = (TAU * i as f64 / n as f64).sin_cos();
+            [r * c, r * s, 5.]
+        };
+        let ring = |e: &mut Entities, centre, r: f64, vertices: &[usize], outer| {
+            let p = e.point(centre);
+            let frame = e.add(format!("AXIS2_PLACEMENT_3D('',#{p},$,$)"));
+            let circle = e.add(format!("CIRCLE('',#{frame},{r:?})"));
+            let mut edges = Vec::new();
+            for (i, &a) in vertices.iter().enumerate() {
+                let b = vertices[(i + 1) % vertices.len()];
+                let edge = e.edge(a, b, circle, outer);
+                edges.push(format!("#{edge}"));
+            }
+            if !outer {
+                edges.reverse();
+            }
+            e.add(format!("EDGE_LOOP('',({}))", edges.join(",")))
+        };
+        let rim: Vec<_> = (0..12).map(|i| e.vertex(polar(12., i, 12))).collect();
+        let bore: Vec<_> = (0..6).map(|i| e.vertex(polar(6., i, 6))).collect();
+        let mut loops = vec![ring(&mut e, [0., 0., 5.], 12., &rim, true)];
+        for (i, &shared) in bore.iter().enumerate() {
+            let mut ends = vec![shared];
+            if i != 2 {
+                ends.push(e.vertex(polar(8., i, 6)));
+            }
+            loops.push(ring(&mut e, polar(7., i, 6), 1., &ends, false));
+        }
+        loops.insert(5, ring(&mut e, [0., 0., 5.], 6., &bore, false));
+        let part = plane_face(e, &loops);
+        let moments = part.face_moments(0).expect("centroid at the common axis");
+        assert!(geom::dist(moments.centroid, [0., 0., 5.]) < 1e-11);
+        let [area, flux] = part.face_mass(0).unwrap();
+        assert!((area - 102. * PI).abs() < 1e-11);
+        assert!((flux - 510. * PI).abs() < 1e-10);
+    }
+
+    fn review_square(inner: &str, first: bool) -> Part {
+        let mut e = Entities::new();
+        let corner = [-9., -9., 5.];
+        let v = e.vertex(corner);
+        let mut polygon = |points: &[V3]| {
+            let vertices: Vec<_> = points
+                .iter()
+                .map(|&p| if p == corner { v } else { e.vertex(p) })
+                .collect();
+            let edges = (0..points.len())
+                .map(|i| {
+                    let j = (i + 1) % points.len();
+                    let line = e.line(points[i], geom::sub(points[j], points[i]));
+                    let edge = e.edge(vertices[i], vertices[j], line, true);
+                    format!("#{edge}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            e.add(format!("EDGE_LOOP('',({edges}))"))
+        };
+        let square = polygon(&[corner, [9., -9., 5.], [9., 9., 5.], [-9., 9., 5.]]);
+        if inner == "double_l" {
+            let outline = [
+                [-3., -3., 5.],
+                [-3., 3., 5.],
+                [-1., 3., 5.],
+                [-1., -1., 5.],
+                [3., -1., 5.],
+                [3., -3., 5.],
+            ];
+            let holes = [polygon(&outline), polygon(&outline)];
+            return plane_face(e, &[square, holes[0], holes[1]]);
+        }
+        let other = match inner {
+            "corner" => polygon(&[corner, [-6., 0., 5.], [0., -6., 5.]]),
+            "cross" => polygon(&[corner, [-6., 0., 5.], [10., -6., 5.]]),
+            "overlap" => polygon(&[corner, [-9., 0., 5.], [0., -6., 5.]]),
+            _ => {
+                let p = [2., 1., 5.];
+                let v = e.vertex(p);
+                let a = e.point(p);
+                let b = if inner == "point" {
+                    a
+                } else {
+                    e.point([3., 1., 5.])
+                };
+                let c = e.add(format!("(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#{a},#{a},#{a},#{a},#{b},#{a},#{a},#{a},#{a}),.UNSPECIFIED.,.T.,.F.) B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(0.,0.25,0.5,0.75,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,0.707106781186548,1.,0.707106781186548,1.,0.707106781186548,1.,0.707106781186548,1.)) REPRESENTATION_ITEM(''))"));
+                let edge = e.edge(v, v, c, true);
+                e.add(format!("EDGE_LOOP('',(#{edge}))"))
+            }
+        };
+        let loops = if first {
+            [other, square]
+        } else {
+            [square, other]
+        };
+        let p = e.point([0., 0., 5.]);
+        let frame = e.add(format!("AXIS2_PLACEMENT_3D('',#{p},$,$)"));
+        let plane = e.add(format!("PLANE('',#{frame})"));
+        let [a, b] = loops.map(|lp| e.add(format!("FACE_BOUND('',#{lp},.T.)")));
+        let f = e.add(format!("ADVANCED_FACE('',(#{a},#{b}),#{plane},.T.)"));
+        crate::step::read_step(e.finish(f).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn planar_review_square_ignores_only_proven_points() {
+        for first in [true, false] {
+            let part = review_square("point", first);
+            let [area, flux] = part.face_mass(0).unwrap();
+            assert!((area - 324.).abs() < 1e-11 && (flux - 1620.).abs() < 1e-10);
+            assert!((part.face_moments(0).unwrap().area - 324.).abs() < 1e-11);
+            // The out-and-back spline is not a point. Main integrates it
+            // with zero net contribution alongside the real square.
+            let retraced = review_square("return", first);
+            assert!(!retraced.point_loop(&retraced.faces[0].loops[usize::from(!first)], None));
+            assert!((retraced.face_mass(0).unwrap()[0] - 324.).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn planar_review_square_with_one_shared_corner() {
+        for first in [false, true] {
+            let [area, flux] = review_square("corner", first).face_mass(0).unwrap();
+            assert!((area - 288.).abs() < 1e-11 && (flux - 1440.).abs() < 1e-10);
+            // The shared edge has no area. The triangular notch removes 9 × 9 / 2.
+            assert!(
+                (review_square("overlap", first).face_mass(0).unwrap()[0] - 283.5).abs() < 1e-11
+            );
+            assert_eq!(review_square("cross", first).face_mass(0), None);
+        }
+    }
+
     /// STEP text of one open face S(u, v) = (u, v, u²) on the unit square: `spans` quadratic
     /// Bézier spans in u (a net of 2·`spans` + 1 rows), one linear span in v, as a writer that
     /// emits dense B-spline surfaces produces (#302). Its area is √5/2 + asinh(2)/4.
@@ -6494,6 +7530,29 @@ mod tests {
         (area, INTEGRAND_EVALUATIONS.with(|n| n.get()))
     }
 
+    #[test]
+    fn tilted_probe_mass_keeps_the_generic_nodes_and_sums() {
+        let tool = crate::volume::tests::rounded_corner_tool();
+        for angle in [0_f64, 23., 45.] {
+            let (s, c) = angle.to_radians().sin_cos();
+            let tilt = [[c, 0., s, 3.], [0., 1., 0., -1.], [-s, 0., c, 2.]];
+            let run = |generic| {
+                let moved = tool.transformed(&tilt).unwrap();
+                GENERIC_NODES.set(generic);
+                ANALYTIC_LINES.set(0);
+                let result = evaluations_of(|| {
+                    (0..moved.faces.len())
+                        .map(|i| moved.face_terms(i).unwrap().map(f64::to_bits))
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(ANALYTIC_LINES.get() > 0, !generic);
+                GENERIC_NODES.set(false);
+                result
+            };
+            assert_eq!(run(false), run(true), "{angle}");
+        }
+    }
+
     fn grooved_solid() -> Part {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/annular_face_groove.step");
@@ -6507,6 +7566,8 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static GENERIC_NODES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static ANALYTIC_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static FORCE_U: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
         pub(super) static DECISION: std::cell::Cell<Option<Result<f64,&'static str>>> = const { std::cell::Cell::new(None) };
     }
@@ -7351,6 +8412,105 @@ mod tests {
             let (_, cost) = evaluations_of(|| integrate_all(&cold));
             assert!(cost > 0, "{what} recomputes");
         }
+    }
+
+    mod transferred_fold {
+        include!("../tests/common/transferred_fold.rs");
+    }
+
+    #[test]
+    fn a_rejected_transfer_does_not_stall_an_enclosing_watch() {
+        let step = transferred_fold::step(-0.157, 1e-6);
+        let part = crate::read_step(step.as_bytes()).unwrap();
+        let outer = watch_feet(|| {
+            assert!(part.declared_boundary(0).is_none());
+            FaceMass::legacy(part.raw_face_terms(0))
+        });
+        assert_eq!(outer.terms.map(|m| m[0]), Some(0.08453333333333336));
+        assert!(!STALLED_FOOT.get());
+        assert_eq!(part.face_moments(0).unwrap().area, 0.08453333333333336);
+        assert_eq!(
+            part.measured_boundary_length(0, |e| 1000. * (e + 1) as f64),
+            Some(3000.)
+        );
+        assert!(part.face_projected_moments(0, [0., 0., 1.]).is_some());
+
+        // The discarded trial must also preserve an earlier, unrelated stall.
+        let other = crate::read_step(step.as_bytes()).unwrap();
+        let stalled = watch_feet(|| {
+            STALLED_FOOT.set(true);
+            assert!(other.declared_boundary(0).is_none());
+            FaceMass::legacy(other.raw_face_terms(0))
+        });
+        assert!(stalled.terms.is_none());
+        assert_eq!(other.face_mass(0).unwrap()[0], 0.08453333333333336);
+    }
+
+    #[test]
+    fn an_accepted_transfer_replays_a_stall_on_every_read() {
+        // The parabola touches the fold. A loose STEP uncertainty admits the
+        // transfer despite the stalled foot. Check the read itself, since a
+        // later integration can also encounter the stall independently.
+        let step = transferred_fold::step(-0.16, 0.1);
+        for warm in [false, true] {
+            let part = crate::read_step(step.as_bytes()).unwrap();
+            let mut at = crate::step::IDENTITY;
+            at[0][3] = 5.;
+            let moved = part.transformed(&at).unwrap();
+            for p in [&part, &moved] {
+                for mesh in [false, true] {
+                    let read = || {
+                        if mesh {
+                            p.mesh_declared_boundary(0)
+                        } else {
+                            p.declared_boundary(0)
+                        }
+                    };
+                    if warm {
+                        assert!(read().is_some());
+                        assert!(STALLED_FOOT.replace(false));
+                    }
+                    let result = watch_feet(|| {
+                        assert!(read().is_some());
+                        FaceMass::legacy(Some([1.; 5]))
+                    });
+                    assert_eq!(result.terms, None, "warm={warm}, mesh={mesh}");
+                }
+                assert_eq!(p.face_mass(0), None);
+            }
+        }
+    }
+
+    /// A moment integral that runs after the mass is cached is refused by a stall too,
+    /// and the stall stays recorded for an enclosing publication (#815).
+    #[test]
+    fn a_stall_during_a_later_moment_integral_refuses_it_and_stays_recorded() {
+        STALLED_FOOT.set(false);
+        assert_eq!(refuse_on_stall(|| Some(3.0)), Some(3.0));
+        assert!(!STALLED_FOOT.get());
+        assert_eq!(
+            refuse_on_stall(|| {
+                STALLED_FOOT.set(true);
+                Some(3.0)
+            }),
+            None
+        );
+        assert!(STALLED_FOOT.get(), "the enclosing publication must see it");
+        // A stall already recorded outside is not erased by a clean call.
+        assert_eq!(refuse_on_stall(|| Some(4.0)), Some(4.0));
+        assert!(STALLED_FOOT.get());
+        STALLED_FOOT.set(false);
+        // Nested: an inner refusal reaches the outer one, which refuses too.
+        let outer = refuse_on_stall(|| {
+            let inner = refuse_on_stall(|| {
+                STALLED_FOOT.set(true);
+                Some(1.0)
+            });
+            assert_eq!(inner, None);
+            Some(2.0)
+        });
+        assert_eq!(outer, None);
+        STALLED_FOOT.set(false);
     }
 
     /// Face moments and the solid's centroid read one integration per face: whichever is

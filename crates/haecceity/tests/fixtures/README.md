@@ -9,6 +9,27 @@ It is an encoder-generated 10 × 10 × 10 mm cube, distributed under Apache-2.0
 
 No user designs or Fusion Gallery files are included.
 
+## Planar mass regressions (#792)
+
+The unit tests in `src/mass.rs` generate original STEP entities in memory.
+`planar_point_loop_has_zero_mass` closes one quadratic spline at (2, 1, 5)
+and varies its middle control point, with line and vertex-loop controls.
+`planar_bands` places two squares and two circles on z = 5, varying the
+bore position and winding to test nesting, crossing and tangency. Only the
+topologies come from the issue description. No brep-bench data is included.
+
+The review probes in `review_square` generate an 18 mm square with either
+a constant rational quadratic spline at (2, 1, 5) or a triangular hole of
+area 36 sharing its lower left vertex. The triangle coordinates and the
+crossing, overlapping and out-and-back controls are original. The declared
+gap test adds a circular hole to the synthetic `master-trim-square.step`
+and separates two pcurve ends within the vertex uncertainty.
+
+`planar_spool_holes_share_vertices_with_the_central_bore` builds an original
+STEP face on z = 5. Six unit holes touch the radius-6 bore at shared
+vertices inside a radius-12 rim. It reproduces the loop and arc counts of
+the reported spool face with independent dimensions and geometry.
+
 ## Legacy PMI plate
 
 `xcaf/plate-legacy-datum-location.step.gz` reuses the committed plate geometry,
@@ -108,6 +129,9 @@ does not hold its seam). `cylsphband_1.5_two_T.step`, `cylsphband_1.5_two_F.step
 `cylsphband_1.5_seam_F.step` (#619, from that review's `gen3.py`) cap it with the sphere zone
 0 ≤ z ≤ 1.5 (two circles, unseamed or seamed) and a disk, volume 102.375π; in the `_F` files
 the zone's sense alone is flipped (read naively 208.52, as the two caps outside the zone).
+For #786, `band_with_pole_seams` in `tests/side_net.rs` generates both senses from those
+synthetic `cylsphband_1.5_two_*` files. It adds a meridian traversed both ways from each
+rim to the north pole at z = 3. The seams overlap above the band. No benchmark data is used.
 `cyltorband_1.5_two_T.step` and `cyltorband_1.5_two_F.step` (#619, same `gen3.py`) cap it with
 the band 0 ≤ z ≤ 1.5 of the spindle torus (R = 1, r = 2) between two circles and a disk, volume
 90π + π∫₀^1.5 (1 + √(4 − z²))² dz = 319.662; in `_F` the band's sense alone is flipped (read
@@ -596,6 +620,7 @@ These gzip-compressed STEP files come from
 
 - `coin-turned-about-a-line-through-its-rim.step.gz` is the step-next.BREP export of `swept/coin-turned-about-a-line-through-its-rim`.
 - `round-cornered-pipe.step.gz` is the Open CASCADE 8.0 export of `sweep/round-cornered-pipe`.
+- `pin-swung-through-ring-sector.step.gz` is `swept/pin-swung-through-ring-sector` at brep-bench 53325bee, written by Open CASCADE 8.0.
 
 ## brep-bench spline trims
 
@@ -604,3 +629,14 @@ The following STEP files are unchanged before compression.
 - `nb-tee.step.gz` — bmander/brep-bench 53325bee (MIT OR Apache-2.0), `fillet/tee-of-two-cylinders`, next.BREP.
 - `oc-vane.step.gz` — bmander/brep-bench 53325bee (MIT OR Apache-2.0), `fillet/vane-on-a-spherical-crown`, Open CASCADE 8.0.
 - `sr-lens.step.gz` — bmander/brep-bench 53325bee (MIT OR Apache-2.0), `nurbs/lens-of-two-nurbs-balls`, springrep 2.5.0.
+- `oc-meissner-corner.step.gz` — bmander/brep-bench 53325bee (MIT OR Apache-2.0), `boolean/meissner-body-round-a-corner`, written by Open CASCADE.
+- `oc-meissner-face.step.gz` — bmander/brep-bench 53325bee (MIT OR Apache-2.0), `boolean/meissner-body-round-a-face`, written by Open CASCADE.
+- `ke-ball-swung.step.gz` — bmander/brep-bench 53325bee (MIT OR Apache-2.0), `swept/ball-swung-across-its-own-center-line`, written by kentron.
+
+## Lemon sectors with poles inside knot spans
+
+`lemon_sector_230.step` and `lemon_sector_230_cut.step` are original Quiddity fixtures under
+Apache-2.0, written from dimensions by a standard-library Python script. A whole CIRCLE of
+radius 5 with its centre 3 from the axis is revolved by SURFACE_OF_REVOLUTION; the face is its
+inner arc over 230 degrees, from z = -4 to the pole at z = 4 or to a plane at z = 2. The
+circle's reference direction is turned 200 degrees from the lower pole.

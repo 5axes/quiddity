@@ -135,6 +135,283 @@ ENDSEC;\nEND-ISO-10303-21;\n",
     }
 }
 
+/// #830. Both profiles are radius-5 arcs with centre 3 from the axis. For the lemon,
+/// integrate 2π(5 cos θ − 3) 5 dθ from the rim (#73) to the pole at sin θ = 4/5.
+/// The bow covers π radians of the apple, so its curved area is
+/// 5π(8 + 6 acos(−3/5)), excluding the four plane faces.
+#[test]
+fn revolution_area_is_independent_of_the_first_edge_at_a_pole() {
+    for (name, expected) in [
+        ("lemon_tip.step", 0.000_694_470_011_731_561_8),
+        ("bow_apple_noisy.step", 334.356_322_838_788_2),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let source = std::fs::read_to_string(path).unwrap();
+        // These fixtures have one EDGE_LOOP per line. Include the last start too,
+        // so all three starts of the cap and all four of the bow are exercised.
+        for start in ["original", "one", "half", "last"] {
+            let mut text = String::new();
+            for line in source.lines() {
+                if let Some((prefix, list)) = line.split_once("EDGE_LOOP('',(") {
+                    let mut edges: Vec<_> = list.strip_suffix("));").unwrap().split(',').collect();
+                    let n = edges.len();
+                    if n >= 3 {
+                        edges.rotate_left(match start {
+                            "one" => 1,
+                            "half" => n / 2,
+                            "last" => n - 1,
+                            _ => 0,
+                        });
+                    }
+                    text.push_str(&format!("{prefix}EDGE_LOOP('',({}));", edges.join(",")));
+                } else {
+                    text.push_str(line);
+                }
+                text.push('\n');
+            }
+            let part = haecceity::read_step(text.as_bytes()).unwrap();
+            let [area, _] = part
+                .face_mass(0)
+                .unwrap_or_else(|| panic!("{name} {start}: refused"));
+            close(&format!("{name} {start}"), area, expected);
+        }
+    }
+}
+
+/// #830. A point on a seam is as near from either end of the chart, so neither round-off nor a
+/// seam drawn within the file's tolerance may move it across: `stretched_sphere` is a whole
+/// ellipsoid bounded by its seam used both ways, and a retry kept on any smaller distance
+/// scattered the seam over both ends and read the face as a plane. Its seam ellipse is also
+/// tilted here, always by less than the file declares; a tolerance capped at 1e-7 mm scatters
+/// the last. (Tilted by 3e-9 rad about its other axis the seam still jumps, and one start gets
+/// a wrong label, both as before #830: probably #604, the seam placed twice at one end.) None
+/// of these faces is a plane, cylinder, cone or sphere.
+#[test]
+fn round_off_does_not_move_a_seam_or_relabel_its_face() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let ellipsoid = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/brep-conformance/stretched_sphere.step.gz");
+    let mut source = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(std::fs::File::open(ellipsoid).unwrap()),
+        &mut source,
+    )
+    .unwrap();
+    const DECLARED: &str = "LENGTH_MEASURE(1.E-7)";
+    let normal =
+        "#49=DIRECTION('',(0.050185389210593456,-0.09080856246789074,-0.9946030523240397));";
+    let tilted = |by: f64, [x, y, z]: [f64; 3]| {
+        let n = [
+            0.050185389210593456 + by * x,
+            -0.09080856246789074 + by * y,
+            -0.9946030523240397 + by * z,
+        ];
+        let [x, y, z] = n;
+        source.replace(normal, &format!("#49=DIRECTION('',({x:?},{y:?},{z:?}));"))
+    };
+    // About the ellipse's reference direction (#50).
+    let axis = [
+        0.9850022593803729,
+        0.16910560621945964,
+        0.034261391692537814,
+    ];
+    let mut cases = vec![source.clone()];
+    for (radians, declared) in [
+        (-3e-8, "1.E-7"),
+        (3e-9, "1.E-7"),
+        (3e-8, "1.E-7"),
+        (-3e-5, "1.E-4"),
+    ] {
+        let text = tilted(radians, axis);
+        assert_ne!(text, source);
+        assert!(text.contains(DECLARED));
+        cases.push(text.replace(DECLARED, &format!("LENGTH_MEASURE({declared})")));
+    }
+    for (case, text) in cases.iter().enumerate().flat_map(|(i, text)| {
+        let turned = text.replace("EDGE_LOOP('',(#272,#273))", "EDGE_LOOP('',(#273,#272))");
+        assert_ne!(&turned, text);
+        [
+            (format!("case {i}"), text.clone()),
+            (format!("case {i} turned"), turned),
+        ]
+    }) {
+        let part = haecceity::read_step(text.as_bytes()).unwrap();
+        let [seam] = part.uv_loops(0).unwrap() else {
+            panic!("{case}: one loop")
+        };
+        // The chart's u runs from 0 to 1.
+        assert!(
+            seam.points
+                .windows(2)
+                .all(|w| (w[1].0 - w[0].0).abs() < 0.5),
+            "{case}: the seam jumps across the chart"
+        );
+        // Right, but for now by luck: both uses of the seam stand at one end (#604).
+        assert!(part.recovered(0).is_none(), "{case}");
+    }
+    // A loose declaration must not stop the lemon's rim, 0.01 mm off, from crossing.
+    let lemon = std::fs::read_to_string(fixtures.join("lemon_tip.step")).unwrap();
+    assert!(lemon.contains(DECLARED) && lemon.contains("(#69,#88,#89)"));
+    for loop_edges in ["(#69,#88,#89)", "(#88,#89,#69)", "(#89,#69,#88)"] {
+        let text = lemon
+            .replace(DECLARED, "LENGTH_MEASURE(1.E-2)")
+            .replace("(#69,#88,#89)", loop_edges);
+        let part = haecceity::read_step(text.as_bytes()).unwrap();
+        let [area, _] = part.face_mass(0).expect("measured at 0.01 mm");
+        close(loop_edges, area, 0.000_694_470_011_731_561_8);
+    }
+    for name in [
+        "lemon_tip.step",
+        "bow_apple_noisy.step",
+        "spheroid_cap_rim.step",
+    ] {
+        let part = haecceity::read_step_file(&fixtures.join(name)).unwrap();
+        assert!(part.recovered(0).is_none(), "{name}");
+    }
+}
+
+/// The text of a gzipped fixture beside these tests.
+fn gzipped(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let bytes = haecceity::step::decode_step_file_bytes(&path, std::fs::read(&path).unwrap());
+    String::from_utf8(bytes.unwrap()).unwrap()
+}
+
+/// The STEP text with every EDGE_LOOP starting `start` edges later.
+fn loops_from(source: &str, start: usize) -> String {
+    let mut parts = source.split("EDGE_LOOP('',(");
+    let mut text = parts.next().unwrap().to_string();
+    for part in parts {
+        let (list, rest) = part.split_once("))").unwrap();
+        let mut edges: Vec<_> = list.split(',').map(str::trim).collect();
+        let n = edges.len();
+        edges.rotate_left(start % n);
+        text.push_str(&format!("EDGE_LOOP('',({})){rest}", edges.join(",")));
+    }
+    text
+}
+
+/// A whole circle of radius 5, centre 3 from the axis, revolved 230 degrees between two
+/// planes: the lemon sector from pole to pole, and the same cut at z = 2 (README). The
+/// circle starts on the far side of the axis, so both poles are inside knot spans. The whole
+/// sector refused; the cut one was 8e-9 of its area out.
+#[test]
+fn lemon_sectors_with_poles_inside_knot_spans_are_exact() {
+    let turn = 230f64.to_radians();
+    // The integrals of r^2 dz and r ds for r = sqrt(25 - z^2) - 3, s the arc length.
+    let square = |z: f64| {
+        34.0 * z - z.powi(3) / 3.0 - 3.0 * (z * (25.0 - z * z).sqrt() + 25.0 * (z / 5.0).asin())
+    };
+    let skin = |z: f64| 5.0 * z - 15.0 * (z / 5.0).asin();
+    for (name, face, top) in [
+        ("lemon_sector_230.step", 0, 4.0),
+        ("lemon_sector_230_cut.step", 1, 2.0),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let source = std::fs::read_to_string(path).unwrap();
+        for start in 0..3 {
+            let part = haecceity::read_step(loops_from(&source, start).as_bytes()).unwrap();
+            let what = format!("{name} start {start}");
+            let [area, _] = part
+                .face_mass(face)
+                .unwrap_or_else(|| panic!("{what}: refused"));
+            close(&what, area, turn * (skin(top) - skin(-4.0)));
+            let (volume, _) = part.solid_mass(0).expect("the solid has a mass");
+            let want = turn / 2.0 * (square(top) - square(-4.0));
+            close(&format!("{what} volume"), volume, want);
+        }
+    }
+}
+
+/// kentron's ball of radius 2 swung 120 degrees about an axis 1 from its centre (README):
+/// three of its faces revolve a circle that crosses the axis inside a knot span, and the
+/// volume came out 2.1e-5 too small. The exact volume integrates its slices across z.
+/// Starts 0 to 3 cover every start of its loops of three and four edges.
+#[test]
+fn a_ball_swung_across_its_axis_is_exact_from_any_loop_start() {
+    let source = gzipped("ke-ball-swung.step.gz");
+    for start in 0..4 {
+        let part = haecceity::read_step(loops_from(&source, start).as_bytes()).unwrap();
+        let (volume, area) = part.solid_mass(0).expect("the solid has a mass");
+        close(
+            &format!("start {start} volume"),
+            volume,
+            59.333_194_348_870_2,
+        );
+        close(&format!("start {start} area"), area, 75.532_870_452_060_8);
+    }
+}
+
+/// A sphere beside a Meissner strip whose sense is flipped in the file no longer corroborates the
+/// strip's loop, so the solid is refused, and within a bounded number of integrand
+/// evaluations (at most 373,633 a face). Read as a strip all the same, one ran for minutes,
+/// past 3,000,000.
+#[test]
+fn a_flipped_neighbour_of_a_revolved_strip_refuses_within_bounded_work() {
+    for (name, spheres) in [
+        ("oc-meissner-corner.step.gz", [1, 2, 3]),
+        ("oc-meissner-face.step.gz", [1, 3, 5]),
+    ] {
+        for sphere in spheres {
+            let source = gzipped(name);
+            let (at, _) = source.match_indices("ADVANCED_FACE(").nth(sphere).unwrap();
+            let (before, face) = source.split_at(at);
+            let text = format!("{before}{}", face.replacen(",.T.);", ",.F.);", 1));
+            let part = haecceity::read_step(text.as_bytes())
+                .unwrap()
+                .with_integration_budget(1_000_000);
+            assert!(part.faces[sphere].reversed);
+            let budget = part.integration_budget().unwrap();
+            let what = format!("{name}, face {sphere} flipped");
+            assert!(budget.refused.is_empty(), "{what}: work {:?}", budget.work);
+            assert!(part.solid_mass(0).is_none(), "{what}: measured");
+        }
+    }
+}
+
+/// brep-bench's two Meissner bodies of width s = 10, as Open CASCADE writes them (README).
+/// Each rounds three edges with a pole-to-pole strip of a circle of radius s revolved about
+/// a chord of length s. Closed forms: V = (2/3 - (√3/4) acos(1/3)) π s³ and
+/// A = (2 - (√3/2) acos(1/3)) π s². A strip turns through the tetrahedron's dihedral angle,
+/// acos(1/3), so its area is acos(1/3) s² (1 - √3 π/6). Four of the six strips refused.
+///
+/// A strip's own sense flipped is read as written, as elsewhere: the strip is then the rest
+/// of its lemon, facing inward. One flipped strip gives the body less the whole lemon,
+/// 389.1761591; all three give 327.8083852.
+#[test]
+fn meissner_bodies_measure_from_any_loop_start() {
+    let fold = (1.0_f64 / 3.0).acos();
+    let volume = (2.0 / 3.0 - 3f64.sqrt() / 4.0 * fold) * PI * 1000.0;
+    let area = (2.0 - 3f64.sqrt() / 2.0 * fold) * PI * 100.0;
+    let strip = fold * 100.0 * (1.0 - 3f64.sqrt() * PI / 6.0);
+    for (name, strips) in [
+        ("oc-meissner-corner.step.gz", [4, 5, 6]),
+        ("oc-meissner-face.step.gz", [2, 4, 6]),
+    ] {
+        let source = gzipped(name);
+        for start in 0..3 {
+            let text = loops_from(&source, start);
+            let part = haecceity::read_step(text.as_bytes()).unwrap();
+            for face in strips {
+                let what = format!("{name} start {start} face {face}");
+                let [got, _] = part
+                    .face_mass(face)
+                    .unwrap_or_else(|| panic!("{what}: refused"));
+                close(&what, got, strip);
+            }
+            let (v, a) = part.solid_mass(0).expect("the solid has a mass");
+            close(&format!("{name} start {start} volume"), v, volume);
+            close(&format!("{name} start {start} area"), a, area);
+        }
+    }
+}
+
 #[test]
 fn revolution_shafts_and_cone_have_analytic_mass_and_moments() {
     for (name, volume, area, centroid) in [
@@ -253,6 +530,50 @@ fn radial_line_disk_and_far_side_annulus_have_analytic_signed_flux() {
             let m = part.face_moments(f).unwrap();
             assert!((m.centroid[0] - x).abs() < 1e-9);
             assert!(geom::dist(m.area_vector, [nx * quarter_area, 0.0, 0.0]) < 1e-9 * quarter_area);
+        }
+    }
+}
+
+#[path = "../../../tests/common/shaft_loops.rs"]
+mod shaft_loops;
+
+/// The small end caps meet the axis at v = 1. Starting there must still close
+/// the parameter boundary across the centre, where every u is the same point.
+#[test]
+fn shaft_cap_domains_and_repairs_survive_loop_rotation() {
+    for (file, caps) in [
+        ("truck_master_shaft_only.step.gz", [4, 9, 14, 19]),
+        ("truck_master_shaft_hole.step.gz", [11, 12, 13, 18]),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(file);
+        let [original, one, half] = shaft_loops::reads(&path);
+        for part in [one, half] {
+            for face in caps {
+                assert!(
+                    part.domain(face).unwrap().contains(0.5, 0.5),
+                    "{file} face {face}"
+                );
+            }
+            assert_eq!(part.input_repairs(), original.input_repairs(), "{file}");
+            assert_eq!(
+                shaft_loops::senses(&part),
+                shaft_loops::senses(&original),
+                "{file}"
+            );
+            close(
+                file,
+                part.solid_mass(0).unwrap().0,
+                original.solid_mass(0).unwrap().0,
+            );
+            for face in 0..part.faces.len() {
+                close(
+                    file,
+                    part.face_mass(face).unwrap()[0],
+                    original.face_mass(face).unwrap()[0],
+                );
+            }
         }
     }
 }
@@ -988,12 +1309,13 @@ fn a_paraboloid_tip_and_a_half_lemon_have_their_exact_mass() {
     // `bow_apple_noisy.step` (README): one apple face over two 90° sectors, its loop reaching
     // each pole twice, off by up to 1e-10. Its edge leaving a pole was inverted from the
     // previous edge's angle there, a quarter turn and more away, and its first node fell on a
-    // wrong point (6e-6 of the volume, #659): it must have its own mass, or none. (40-digit
-    // closed forms, README.)
-    if let Some((volume, area)) = at("bow_apple_noisy.step").solid_mass(0) {
-        close("bow apple: volume", volume, 768.870_163_820_388_1);
-        close("bow apple: area", area, 603.786_066_397_606_3);
-    }
+    // wrong point (6e-6 of the volume, #659). Closing the turn at the first edge instead
+    // of between sectors then refused this start (#830). See README for the closed forms.
+    let (volume, area) = at("bow_apple_noisy.step")
+        .solid_mass(0)
+        .expect("the bow apple has a mass");
+    close("bow apple: volume", volume, 768.870_163_820_388_1);
+    close("bow apple: area", area, 603.786_066_397_606_3);
     // `crescent_225.step` (README): the lemon's arc out from pole to pole and back on a second
     // arc, of radius ρ' = √(3.3² + 16) about a centre 3.3 from the axis, one face, revolved 225°
     // with no noise. A point half a millimetre from a pole on one sheet was inverted onto the

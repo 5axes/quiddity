@@ -228,8 +228,13 @@ fn short_run(start: f64, end: f64, next: f64) -> bool {
 
 // At a clamped end even a single span can carry an independent pole.
 // A terminal run shorter than the distance to the first Kronrod node
-// can disappear from both rules. An affine extension does not change
-// speed: compare all its extra poles against the continuing line.
+// can disappear from both rules. The run is harmless if its extra poles
+// continue the line of the next two (the speed does not change), or
+// continue the next span's own polynomial, however that curves: then its
+// knots could be removed without moving the surface.
+// The second does not hold on a carrier closed in this direction. There
+// the run is no end: the surface goes on across the seam, where the other
+// end follows a different polynomial.
 fn terminal_band(s: &NurbsSurface, along_u: bool) -> bool {
     let (k, p, across) = if along_u {
         (&s.knots_u, s.degree_u, s.control_points[0].len())
@@ -237,6 +242,17 @@ fn terminal_band(s: &NurbsSurface, along_u: bool) -> bool {
         (&s.knots_v, s.degree_v, s.control_points.len())
     };
     let n = k.len() - p - 1;
+    let (lo, hi) = s.control_bounds();
+    let size = geom::dist(lo, hi);
+    let tol = 128. * f64::EPSILON * size;
+    let closed = (0..across).all(|a| {
+        let (first, last) = if along_u {
+            (s.control_points[0][a], s.control_points[n - 1][a])
+        } else {
+            (s.control_points[a][0], s.control_points[a][n - 1])
+        };
+        geom::dist(first, last) <= 1e-9 * size
+    });
     for reverse in [false, true] {
         let knot = |i: usize| if reverse { -k[k.len() - 1 - i] } else { k[i] };
         let g = |i: usize| (1..=p).map(|l| knot(i + l) - knot(p)).sum::<f64>() / p as f64;
@@ -245,8 +261,6 @@ fn terminal_band(s: &NurbsSurface, along_u: bool) -> bool {
                 continue;
             }
             let h = j - p;
-            let (lo, hi) = s.control_bounds();
-            let tol = 128. * f64::EPSILON * geom::dist(lo, hi);
             for a in 0..across {
                 let at = |l: usize| {
                     let b = if reverse { n - 1 - l } else { l };
@@ -255,13 +269,40 @@ fn terminal_band(s: &NurbsSurface, along_u: bool) -> bool {
                 };
                 let (q, w) = at(h);
                 let (r, z) = at(h + 1);
-                for i in 0..h {
+                let line = |i: usize| {
                     let (point, weight) = at(i);
                     let t = (g(i) - g(h)) / (g(h + 1) - g(h));
                     let residual = geom::sub(geom::sub(point, q), geom::scale(geom::sub(r, q), t));
-                    if weight != w || w != z || geom::norm(residual) > tol {
-                        return true;
+                    weight == w && w == z && geom::norm(residual) <= tol
+                };
+                // The pole the next span's polynomial has at i is its blossom
+                // at knots i+1..=i+p, taken on (w (P-q), w). These knots all
+                // lie in the run, so every blend extrapolates by less than
+                // run/span < 0.0022: p steps lose about 2 (p + 1) ulps of the
+                // net's size, well inside tol at any practical degree. A
+                // weight error moves the surface by up to the net's size.
+                let polynomial = |i: usize| {
+                    let mut d: Vec<[f64; 4]> = (h..=j)
+                        .map(|l| {
+                            let (point, weight) = at(l);
+                            let [x, y, z] = geom::scale(geom::sub(point, q), weight);
+                            [x, y, z, weight]
+                        })
+                        .collect();
+                    for step in 1..=p {
+                        for l in (step..=p).rev() {
+                            let (from, to) = (knot(h + l), knot(j + l + 1 - step));
+                            let t = (knot(i + step) - from) / (to - from);
+                            d[l] = std::array::from_fn(|c| (1. - t) * d[l - 1][c] + t * d[l][c]);
+                        }
                     }
+                    let [x, y, z, blend] = d[p];
+                    let (point, weight) = at(i);
+                    let residual = geom::sub([x, y, z], geom::scale(geom::sub(point, q), weight));
+                    geom::norm(residual) + (blend - weight).abs() * size <= tol * weight
+                };
+                if !(0..h).all(line) && (closed || !(0..h).all(polynomial)) {
+                    return true;
                 }
             }
         }
@@ -530,6 +571,183 @@ fn lines(spans: &[Span]) -> Vec<Line> {
         .collect()
 }
 
+impl Part {
+    fn planar_grid(&self, face: usize, boundary: Option<&DeclaredBoundary>) -> Option<(Grid, f64)> {
+        let fc = &self.faces[face];
+        let Surface::Plane { frame: f } = fc.surface else {
+            return None;
+        };
+        let grid = Grid {
+            projection: Projection::new(f.origin, f.x, f.y, f.z),
+            ..Grid::default()
+        };
+        // Keep the round-off allowance at the original scale even when
+        // repeated subdivision approaches a contact at the chart origin.
+        let domain = self.domain_on(face, boundary)?;
+        let ((u, v), (s, t)) = (domain.u_range(), domain.v_range());
+        let tol =
+            64. * f64::EPSILON * (u.abs() + v.abs() + s.abs() + t.abs() + geom::norm(f.origin));
+        Some((grid, tol))
+    }
+
+    // A possible island or an inconclusive check may require a separate
+    // recognition view. Only the actual subtraction can refuse public mass.
+    pub(crate) fn candidate_overlap(
+        &self,
+        face: usize,
+        boundary: Option<&DeclaredBoundary>,
+    ) -> Option<bool> {
+        *self.cache[face].candidate_overlap[usize::from(boundary.is_some())].get_or_init(|| {
+            let outer = self.place_loops(face, boundary)?.0;
+            let holes: Vec<_> = (0..self.faces[face].loops.len())
+                .filter(|&i| i != outer)
+                .collect();
+            self.planar_overlap(face, boundary, outer, &holes)
+        })
+    }
+
+    pub(in crate::mass) fn planar_overlap(
+        &self,
+        face: usize,
+        boundary: Option<&DeclaredBoundary>,
+        outer: usize,
+        holes: &[usize],
+    ) -> Option<bool> {
+        let (grid, roundoff) = self.planar_grid(face, boundary)?;
+        let tol = roundoff + geom::COORD_FLOOR + self.file_uncertainty().unwrap_or(0.).max(0.);
+        // This optional proof has its own allowance, independent of the face meter.
+        let fuel = std::cell::Cell::new(MAX_PANELS);
+        let charge = || {
+            fuel.set(fuel.get().checked_sub(1)?);
+            Some(())
+        };
+        type Path = Vec<(Piece, bool)>;
+        let inside = |p: &Piece, path: &Path| {
+            path.iter().try_fold(false, |odd, (q, _)| {
+                Some(odd ^ p.parity(q, tol, 0, charge)?.0)
+            })
+        };
+        let shared = |x, a: &Path, b: &Path| {
+            let probe = Piece::line(x, x);
+            inside(&probe, b) == Some(true) && inside(&probe, a) == Some(true)
+        };
+        let witness = |a: &Path, b: &Path, side: bool| {
+            a.iter().any(|(p, _)| {
+                if let Some(hit) = inside(p, b) {
+                    return hit == side;
+                }
+                // Coincident boundaries have no strict boundary witness. Try
+                // both sides of the midpoint and require two interior proofs.
+                let [u, v, _] = geom::sub(p.last(), p.first());
+                if side && let Some(n) = geom::unit([-v, u, 0.]) {
+                    let m = p.sample(0.5).0;
+                    if [-4., 4.]
+                        .into_iter()
+                        .any(|d| shared(geom::add(m, geom::scale(n, d * tol)), a, b))
+                    {
+                        return true;
+                    }
+                }
+                let on_side = |x| inside(&Piece::line(x, x), b) == Some(side);
+                if on_side(p.first()) {
+                    return true;
+                }
+                // Bisect only spans still containing possible contacts. Test the
+                // split point between them. Bound the search on shared edges.
+                let all: Vec<_> = b.iter().map(|(q, _)| q).collect();
+                let mut spans = std::collections::VecDeque::from([(p.split(0.5), all)]);
+                for _ in 0..64 {
+                    let Some(((left, right), candidates)) = spans.pop_front() else {
+                        break;
+                    };
+                    // Both half starts are now tested against the WHOLE loop.
+                    // A separated piece can still change its ray contribution
+                    // at the new start. Only contact tests inherit the pruning.
+                    if on_side(left.last()) {
+                        return true;
+                    }
+                    for half in [left, right] {
+                        let mut near = Vec::new();
+                        for &q in &candidates {
+                            if half.parity(q, tol, 0, charge).is_none() {
+                                if fuel.get() == 0 {
+                                    return false;
+                                }
+                                near.push(q);
+                            }
+                        }
+                        if !near.is_empty() {
+                            spans.push_back((half.split(0.5), near));
+                        }
+                    }
+                }
+                false
+            })
+        };
+        let rim = grid.boundary(self, (face, outer), boundary, None)?;
+        rim.first()?;
+        let mut paths: Vec<(geom::Bounds, Path)> = Vec::new();
+        for &i in holes {
+            charge()?;
+            let path = grid.boundary(self, (face, i), boundary, None)?;
+            if witness(&path, &rim, false) {
+                return Some(true);
+            }
+            let mut bounds = geom::Bounds::empty();
+            for &h in path.iter().flat_map(|(p, _)| &p.0) {
+                bounds.add(point(h));
+            }
+            for (b, other) in &paths {
+                if (0..2).any(|k| bounds.max[k] < b.min[k] || b.max[k] < bounds.min[k]) {
+                    continue;
+                }
+                charge()?;
+                if shared(bounds.centre(), &path, other)
+                    || witness(&path, other, true)
+                    || witness(other, &path, true)
+                {
+                    return Some(true);
+                }
+            }
+            paths.push((bounds, path));
+        }
+        charge()?;
+        Some(false)
+    }
+
+    pub(in crate::mass) fn planar_holes(
+        &self,
+        face: usize,
+        boundary: Option<&DeclaredBoundary>,
+        loops: &[usize],
+    ) -> Option<Vec<bool>> {
+        let (grid, tol) = self.planar_grid(face, boundary)?;
+        let mut holes = vec![false; self.faces[face].loops.len()];
+        let mut paths: Vec<(usize, Vec<(Piece, bool)>)> = Vec::new();
+        for &i in loops {
+            let path = grid.boundary(self, (face, i), boundary, None)?;
+            path.first()?;
+            for (j, other) in &paths {
+                // Check every pair for separation. One ray per loop
+                // then suffices to count the loops enclosing its start.
+                for (a, (p, _)) in path.iter().enumerate() {
+                    for (b, (q, _)) in other.iter().enumerate() {
+                        let (in_j, in_i) = p.parity(q, tol, 0, spend_work)?;
+                        if a == 0 {
+                            holes[i] ^= in_j;
+                        }
+                        if b == 0 {
+                            holes[*j] ^= in_i;
+                        }
+                    }
+                }
+            }
+            paths.push((i, path));
+        }
+        Some(holes)
+    }
+}
+
 impl Grid {
     fn boundary(
         &self,
@@ -540,10 +758,11 @@ impl Grid {
     ) -> Option<Vec<(Piece, bool)>> {
         let (face, i) = spec;
         let fc = &part.faces[face];
-        let Surface::Freeform { surface: s, .. } = &fc.surface else {
-            return None;
+        let (u0, u1, v0, v1) = match &fc.surface {
+            Surface::Freeform { surface, .. } => surface.domain(),
+            Surface::Plane { .. } => (0., 1., 0., 1.),
+            _ => return None,
         };
-        let (u0, u1, v0, v1) = s.domain();
         let uv = |q: V3| [(q[0] - u0) / (u1 - u0), (q[1] - v0) / (v1 - v0), 0.];
         let mut result = Vec::new();
         if let Some(paths) = paths.or_else(|| self.rim.as_ref().map(|r| r.paths.as_slice())) {
@@ -560,7 +779,9 @@ impl Grid {
         let mut first = None;
         let connect = |start: V3, end: V3| {
             let d = (end[0] - start[0]).hypot(end[1] - start[1]);
-            if d > 1e-6 {
+            if d > 1e-6
+                && let Surface::Freeform { surface: s, .. } = &fc.surface
+            {
                 // Multiple loops do not go through prepare_preferred_paths.
                 // Apply its physical check to gaps between native pcurves.
                 if self.projection.is_some() || boundary.is_none() {

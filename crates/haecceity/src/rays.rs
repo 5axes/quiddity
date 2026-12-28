@@ -83,6 +83,8 @@ pub(super) struct RayEdges {
     cracks: Vec<std::sync::OnceLock<f64>>,
     /// Geometry-only cylinder trim checks, shared across probe passes.
     walls: std::sync::OnceLock<Box<[WallChecks]>>,
+    /// The spline edges between flat faces that aren't proved straight ([`super::volume`]).
+    pub(super) bent: std::sync::OnceLock<Vec<usize>>,
 }
 
 #[derive(Debug, Default)]
@@ -140,7 +142,7 @@ pub struct RayCaster<'a> {
     /// The faces rays meet, ascending and without repeats (sized by the solid, not the part).
     member: Vec<usize>,
     /// Whether every face rays meet can be intersected, so that [`Self::hits`] never gives up.
-    intersectable: bool,
+    pub(super) intersectable: bool,
     /// Whole-solid straight edges and box hierarchy for flat range cutting, once asked.
     pub(super) flat: std::sync::OnceLock<Option<Box<super::volume::FlatSolid>>>,
 }
@@ -225,6 +227,7 @@ impl<'a> RayCaster<'a> {
                 .collect(),
             runs: part.edges.iter().map(|e| runs(&e.samples)).collect(),
             walls: std::sync::OnceLock::new(),
+            bent: std::sync::OnceLock::new(),
             cracks: (0..part.edges.len())
                 .map(|_| std::sync::OnceLock::new())
                 .collect(),
@@ -489,6 +492,9 @@ impl<'a> RayCaster<'a> {
     /// line that only touches a face at its boundary (a double root on an edge, as along the
     /// circle where a blend meets a face tangentially) meets it at that one point and does not
     /// pass through it: whatever the line crosses there belongs to the faces across the edge.
+    ///
+    /// Exactly on an edge, either face, both or neither may report the hit: each reads the point by
+    /// its own rounding. [`Self::hits`] is the one to ask there.
     pub fn trimmed_hits(&self, origin: V3, dir: V3, t_max: f64) -> Option<Vec<Hit>> {
         let on_trim = |c: &Crossing| match c.contact {
             Contact::Edge { inside } => {

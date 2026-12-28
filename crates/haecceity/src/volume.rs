@@ -14,6 +14,9 @@
 //! can also use [`plate_panels`].
 
 mod curved;
+mod hollow;
+mod reach;
+mod separate;
 
 use std::cell::Cell;
 use std::f64::consts::{PI, TAU};
@@ -175,6 +178,8 @@ const MAX_UNION_PLANES: usize = 32;
 const MAX_UNION_LINES: usize = 65_536;
 /// A single curved solid can expose many separate bores in each slice.
 const MAX_CURVED_LINES: usize = 2_000_000;
+/// For one of the passes compared where cylinders cross: tubes have many outlines.
+const MAX_CROSSING_LINES: usize = 262_144;
 const MAX_INTERVAL_CUTS: usize = 512;
 const MAX_QUERY_CUTS: usize = 16_384;
 
@@ -271,7 +276,7 @@ fn empty_volume_with(s: &Classifier<'_>, p: &Probe<'_>, c: CutRef<'_>) -> Option
             _ => None,
         })
         && let Some(curved::Section::Cone { ends, .. }) =
-            curved::Section::of(&Side::of_solid(r, &r.bounds(), None), frame)
+            curved::Section::of(&Side::of_solid(r, &r.bounds(), None, &[]), frame)
     {
         if let Some(region) = overlap(&s.rays().bounds(), &r.bounds()) {
             let (_, hi) = span(&[region], frame.z);
@@ -298,8 +303,21 @@ fn empty_volume_with(s: &Classifier<'_>, p: &Probe<'_>, c: CutRef<'_>) -> Option
 /// on one side, parallel to a sampling axis. Overlapping solid boxes also
 /// require at most 32 local planes. The extra integration work is bounded
 /// by 65,536 lines per pass for these unions. A single curved solid
-/// allows up to two million lines and requires resolved surface extrema
-/// and converged quadrature.
+/// allows up to two million lines and requires converged quadrature.
+///
+/// Where the extrema of a curved face near the probe are not known (a spline
+/// face, or a cone or torus tilted against another), empty and full are given
+/// only when every such face is proved clear of the drawn-in probe, and any
+/// other volume only when two measurements along different axes agree to a
+/// millionth of the probe. The same holds where a cylinder of the solid lies across one of a solid
+/// probe's, if every round face near both is a cylinder across one common normal. There empty is also given when a plane or a round wall is proved to lie between the
+/// two solids, though they may touch: both must have flat and cylindrical faces only.
+///
+/// An edge between two flat faces must be straight. One written as a spline counts as straight if
+/// it traces its own chord or stays within `COORD_FLOOR` of the line its faces share. Any other
+/// leaves its solid without an answer, unless both faces lie in one plane: every volume of the
+/// solid could be wrong. A classifier of several solids is silenced by one such edge in any of
+/// them, so ask solid by solid ([`Classifier::for_solid`]) where only some have one.
 ///
 /// A ball against a ring sector is measured directly in meridian planes when
 /// its disks are nested. A pointed cone probe also checks an apparently empty
@@ -333,6 +351,8 @@ pub fn common_volume(solid: &Classifier<'_>, probe: &Probe<'_>) -> Option<f64> {
         }
     };
     run_with_cuts(|_| None, || separated_volume(solid, probe), run)
+        .or_else(|| separate::apart(solid, probe).then_some(0.))
+        .or_else(|| past_curved(solid, probe, f64::INFINITY))
 }
 
 /// Whether *solid*'s material fills at most *limit* of *probe*'s volume: [`common_volume`]
@@ -344,7 +364,19 @@ pub fn common_volume(solid: &Classifier<'_>, probe: &Probe<'_>) -> Option<f64> {
 /// A pass stopped short has not met every line, and a line unresolved further on would have
 /// left the volume unanswered:
 /// the first pass is finished before an at-most answer stands on it.
+///
+/// With *limit* 0 several solids are first asked one by one: their union leaves the probe empty
+/// exactly if each of them does, and one solid can be measured beside curved faces where a
+/// union cannot. Where one gives no answer, is not closed or has a face lines cannot meet, the
+/// union is asked.
 pub fn fills_at_most(solid: &Classifier<'_>, probe: &Probe<'_>, limit: f64) -> bool {
+    if limit == 0.0
+        && let Some(members) = solid.members.as_deref().filter(|m| !m.is_empty())
+        && (0..solid.rays().part.solids.len()).all(|s| solid.rays().part.solid_is_valid(s))
+        && (members.iter()).all(|m| m.rays().intersectable && fills_at_most(m, probe, 0.0))
+    {
+        return true;
+    }
     if let Some(pair) = curved::BallSector::of(solid, probe) {
         return pair
             .volume()
@@ -365,33 +397,37 @@ pub fn fills_at_most(solid: &Classifier<'_>, probe: &Probe<'_>, limit: f64) -> b
     // witness rules out emptiness; a raw witness above the limit rules out the
     // nonnegative full integral. Acceptance still completes every required pass.
     let witness = (0.0..1.0).contains(&limit);
-    let rejected = |safe: f64| (safe > 0.0 && safe / whole > limit).then_some(false);
+    let rejected = |safe: f64| (safe > 0.0 && safe / whole > limit).then_some(Some(false));
     let run = |c: CutRef<'_>| {
         let stop1 = |[m, a]: Pair| m > 0.0 && (limit < 1.0 || a > 0.0);
-        let Some(([material, air], short)) = inset_in(solid, probe, &stop1, witness, c) else {
-            return false;
-        };
+        let ([material, air], short) = inset_in(solid, probe, &stop1, witness, c)?;
         if material == 0.0 {
-            return at_most(empty_volume_with(solid, probe, c));
+            return Some(at_most(empty_volume_with(solid, probe, c)));
         }
         if air == 0.0 && !short {
-            return at_most(airless_volume_with(solid, probe, c));
+            return Some(at_most(airless_volume_with(solid, probe, c)));
         }
         let stop2 = |[m, _]: Pair| m / whole > limit;
-        match shared_in(solid, probe, 0.0, &stop2, witness, c) {
-            Some(([m, _], false)) if at_most(Some(m)) => {
-                !short
-                    || match inset_in(solid, probe, &|_| false, false, c) {
-                        Some(([0.0, _], _)) => at_most(empty_volume_with(solid, probe, c)),
-                        Some(([_, 0.0], _)) => at_most(airless_volume_with(solid, probe, c)),
-                        Some(_) => true,
-                        None => false,
-                    }
-            }
-            _ => false,
-        }
+        let (m, stopped) = shared_in(solid, probe, 0.0, &stop2, witness, c)?;
+        Some(
+            !stopped
+                && at_most(Some(m[0]))
+                && (!short
+                    || match inset_in(solid, probe, &|_| false, false, c)? {
+                        ([0.0, _], _) => at_most(empty_volume_with(solid, probe, c)),
+                        ([_, 0.0], _) => at_most(airless_volume_with(solid, probe, c)),
+                        _ => true,
+                    }),
+        )
     };
-    run_with_cuts(rejected, || at_most(separated_volume(solid, probe)), run)
+    run_with_cuts(
+        rejected,
+        || Some(at_most(separated_volume(solid, probe))),
+        run,
+    )
+    .unwrap_or_else(|| {
+        limit >= 0. && separate::apart(solid, probe) || at_most(past_curved(solid, probe, limit))
+    })
 }
 
 /// The probe's own volume; `None` for a solid probe whose mass cannot be integrated.
@@ -424,6 +460,22 @@ pub fn probe_volume(probe: &Probe<'_>) -> Option<f64> {
 }
 
 impl Probe<'_> {
+    /// A point well inside the probe: midway along a line through its middle.
+    fn inner_point(&self) -> Option<V3> {
+        let b = self.bounds();
+        if let Probe::Box(_) = self {
+            return Some(b.centre());
+        }
+        let k = slice_axes(geom::sub(b.max, b.min))[2];
+        let (mut origin, mut dir) = (b.centre(), [0.; 3]);
+        origin[k] = b.min[k] - 1.;
+        dir[k] = 1.;
+        self.intervals(origin, dir, b.max[k] - origin[k] + 1.)?
+            .into_iter()
+            .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))
+            .map(|(lo, hi)| geom::add(origin, geom::scale(dir, 0.5 * (lo + hi))))
+    }
+
     fn bounds(&self) -> Bounds {
         match self {
             Probe::Box(b) => *b,
@@ -609,13 +661,16 @@ fn remote_edges(rays: &RayCaster<'_>, faces: &[usize], probe: &RayCaster<'_>) ->
 type Slab = (V3, f64, f64);
 
 impl<'a> Side<'a> {
-    /// The solid's faces whose boxes meet *region* and reach every slab of a planar probe.
+    /// The solid's faces whose boxes meet *region* and reach every slab of a planar probe, but
+    /// for those *without*.
     fn of_solid(
         rays: &'a RayCaster<'a>,
         region: &Bounds,
         planar: Option<(&RayCaster<'_>, &[Slab])>,
+        without: &[usize],
     ) -> Self {
         let mut faces = faces_meeting(rays, region);
+        faces.retain(|f| !without.contains(f));
         faces.retain(|&f| !matches!(&rays.part.faces[f].surface, Surface::Freeform{surface,..} if curved::misses(surface,region)));
         if let Some((_, slabs)) = planar {
             faces.retain(|&f| !box_misses_slabs(&rays.face_boxes[f], slabs));
@@ -646,7 +701,7 @@ impl<'a> Side<'a> {
         }
         let edges = ids
             .into_iter()
-            .map(|e| Polyline::of(&part.edges[e]))
+            .map(|e| Polyline::in_part(part, e))
             .collect();
         Side {
             edges,
@@ -656,6 +711,39 @@ impl<'a> Side<'a> {
             curved_faces,
             rays: Some(rays),
         }
+    }
+
+    /// The axes of the cylinders near the region.
+    fn round_axes(&self) -> impl Iterator<Item = V3> + '_ {
+        self.curved_faces
+            .iter()
+            .filter_map(|&f| match self.rays?.part.faces[f].surface {
+                Surface::Cylinder { frame, .. } => Some(frame.z),
+                _ => None,
+            })
+    }
+
+    /// Leaves out the seams of cylinders: a seam bounds nothing, and a break beside an outline
+    /// cuts off a panel too narrow to integrate.
+    fn without_seams(mut self) -> Self {
+        let Some(rays) = self.rays else {
+            return self;
+        };
+        let part = rays.part;
+        let seams: Vec<(V3, V3)> = self
+            .curved_faces
+            .iter()
+            .filter(|&&f| matches!(part.faces[f].surface, Surface::Cylinder { .. }))
+            .flat_map(|&f| part.face_edges(f))
+            .filter(|&e| {
+                matches!(part.edges[e].curve, Curve::Line { .. }) && part.edge_faces()[e].len() == 1
+            })
+            .map(|e| (part.edges[e].start, part.edges[e].end))
+            .collect();
+        self.edges.retain(|e| {
+            !(e.straight && seams.contains(&(e.points[0], e.points[e.points.len() - 1])))
+        });
+        self
     }
 
     /// Each planar face's extents in its own plane, for [`plane_breaks_in`]'s filter.
@@ -879,8 +967,173 @@ impl Side<'_> {
     }
 }
 
+/// Whether a spline runs from its first control point to its last without turning back, every
+/// control point and both of the edge's vertices no further than *tol* `off` a line, and the
+/// vertices between its ends. The control points bound the curve, so it is that line.
+fn runs_along(edge: &Edge, tol: f64, off: &dyn Fn(V3) -> f64) -> bool {
+    let Curve::Nurbs(curve) = &edge.curve else {
+        return false;
+    };
+    let points = curve.control_points();
+    // Where an inner knot is repeated more often than the degree, one piece ends at a control
+    // point and the next starts at the one after it: a gap, unless they are the same.
+    let (p, knots) = (curve.degree(), curve.knots());
+    let inner = &knots[p + 1..knots.len() - p - 1];
+    if inner
+        .windows(p + 1)
+        .enumerate()
+        .any(|(i, w)| w[0] == w[p] && geom::dist(points[i + p], points[i + p + 1]) > tol)
+    {
+        return false;
+    }
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let run = geom::sub(last, first);
+    let Some(dir) = geom::unit(run) else {
+        return false;
+    };
+    let length = geom::norm(run);
+    let along = |p: V3| geom::dot(geom::sub(p, first), dir);
+    // An unclamped curve ends short of its outer control points.
+    let (a, b) = curve.domain();
+    let (from, to) = (along(curve.value(a)), along(curve.value(b)));
+    let mut at = 0.;
+    points.iter().all(|&p| {
+        let t = along(p);
+        let onward = t >= at - tol && t <= length + tol;
+        at = t.max(at);
+        onward && off(p) <= tol
+    }) && [edge.start, edge.end].into_iter().all(|p| {
+        let t = along(p);
+        t >= from - COORD_FLOOR && t <= to + COORD_FLOOR && off(p) <= COORD_FLOOR
+    })
+}
+
+/// Whether a spline edge traces its own chord to round-off, whatever its degree and weights.
+fn on_own_chord(edge: &Edge) -> bool {
+    let Curve::Nurbs(curve) = &edge.curve else {
+        return false;
+    };
+    let (Some(&a), Some(&b)) = (
+        curve.control_points().first(),
+        curve.control_points().last(),
+    ) else {
+        return false;
+    };
+    let Some(dir) = geom::unit(geom::sub(b, a)) else {
+        return false;
+    };
+    let size = geom::dist(a, b) + geom::norm(a).max(geom::norm(b));
+    runs_along(edge, 64. * f64::EPSILON * size, &|p| {
+        geom::norm(geom::cross(geom::sub(p, a), dir))
+    })
+}
+
+/// How the faces along an edge lie, if all of them are flat.
+enum FlatFaces {
+    /// Two in one plane: an edge between them bounds no material.
+    Coplanar,
+    /// Two that meet in a line known this well: how far a point is off it, round-off included.
+    Meeting(Box<dyn Fn(V3) -> f64>),
+    Other,
+}
+
+/// Flat faces whose normals are this near parallel have no line of their own. Before that, the
+/// line's round-off, which grows as they come near parallel, passes [`COORD_FLOOR`].
+const PARALLEL_FACES: f64 = geom::SMOOTH_ARC_GAP;
+
+fn flat_faces(part: &crate::Part, edge: usize) -> Option<FlatFaces> {
+    let faces = &part.edge_faces()[edge];
+    let frames: Option<Vec<Frame>> = faces
+        .iter()
+        .map(|&f| match part.faces[f].surface {
+            Surface::Plane { frame } => Some(frame),
+            _ => None,
+        })
+        .collect();
+    let frames = frames?;
+    let &[a, b] = frames.as_slice() else {
+        return Some(FlatFaces::Other);
+    };
+    let (sine, cosine) = (geom::norm(geom::cross(a.z, b.z)), geom::dot(a.z, b.z));
+    let e = &part.edges[edge];
+    let heights = move |p: V3| [a, b].map(|q| geom::dot(geom::sub(p, q.origin), q.z));
+    if sine <= PARALLEL_FACES {
+        let one = [e.start, e.end]
+            .into_iter()
+            .all(|p| heights(p).iter().all(|h| h.abs() <= COORD_FLOOR));
+        return Some(if one {
+            FlatFaces::Coplanar
+        } else {
+            FlatFaces::Other
+        });
+    }
+    let size = [a.origin, b.origin, e.start, e.end]
+        .map(geom::norm)
+        .into_iter()
+        .fold(0., f64::max);
+    let roundoff = 16. * f64::EPSILON * size / sine;
+    Some(FlatFaces::Meeting(Box::new(move |p| {
+        let [x, y] = heights(p);
+        (x * x + y * y - 2. * x * y * cosine).max(0.).sqrt() / sine + roundoff
+    })))
+}
+
+/// Whether an edge between two flat faces lies on the line they share, within [`COORD_FLOOR`].
+fn on_common_line(part: &crate::Part, edge: usize) -> bool {
+    matches!(part.edges[edge].curve, Curve::Nurbs(_))
+        && matches!(flat_faces(part, edge), Some(FlatFaces::Meeting(off))
+            if runs_along(&part.edges[edge], COORD_FLOOR, &off))
+}
+
+/// Whether every spline edge between flat faces of the solid is proved straight. Rays cross the
+/// whole solid and count against the splines, while the breaks among flat faces come from
+/// straight edges only: with any other such edge the volume can be wrong (#944).
+fn flat_edges_proved(rays: &RayCaster<'_>) -> bool {
+    let part = rays.part;
+    let Some(edges) = part.ray_edges.get() else {
+        return false;
+    };
+    let bent = edges.bent.get_or_init(|| {
+        let proved = |e: usize| {
+            on_own_chord(&part.edges[e])
+                || match flat_faces(part, e) {
+                    None | Some(FlatFaces::Coplanar) => true,
+                    Some(FlatFaces::Meeting(off)) => runs_along(&part.edges[e], COORD_FLOOR, &off),
+                    Some(FlatFaces::Other) => false,
+                }
+        };
+        (0..part.edges.len())
+            .filter(|&e| matches!(part.edges[e].curve, Curve::Nurbs(_)) && !proved(e))
+            .collect()
+    });
+    let mine = |f: &usize| rays.faces.contains(f);
+    !bent.iter().any(|&e| part.edge_faces()[e].iter().any(mine))
+}
+
 impl<'a> Polyline<'a> {
+    fn in_part(part: &'a crate::Part, edge: usize) -> Self {
+        let e = &part.edges[edge];
+        if on_common_line(part, edge) {
+            Polyline::line(e)
+        } else {
+            Polyline::of(e)
+        }
+    }
+
+    fn line(edge: &Edge) -> Self {
+        Polyline {
+            points: vec![edge.start, edge.end].into(),
+            curve: None,
+            straight: true,
+        }
+    }
+
     fn of(edge: &'a Edge) -> Self {
+        if on_own_chord(edge) {
+            return Polyline::line(edge);
+        }
         let straight = matches!(edge.curve, Curve::Line { .. });
         let curve = (!straight).then_some(&edge.curve);
         Polyline {
@@ -1077,6 +1330,281 @@ fn plate_panels(
     Some(([0., (x1 - x0) * (y1 - y0) * depth], false))
 }
 
+/// Lets a pass measure beside curved faces whose turning heights are not known. Its number is
+/// then only as good as the lines that happen to meet them: [`past_curved`] settles it.
+#[derive(Clone, Copy)]
+struct Free<'a> {
+    /// Faces proved clear of the probe, left out altogether.
+    clear: &'a [usize],
+    /// Whether a cylinder of the solid lies across one of the probe's.
+    crossing: bool,
+    /// Whether the pass is one of two to be compared. Otherwise every face left, the probe's own
+    /// too, must have its turning heights known.
+    compared: bool,
+    /// Which of the three ways round to lay the slices and the lines.
+    turn: u8,
+    /// The Bézier points of each spline piece near the probe. Both passes break at every
+    /// piece's ends, so that none lies between their lines: a rib or a spike has its own knots.
+    pieces: &'a [Vec<V3>],
+}
+
+/// Two passes at right angles agree when they differ by no more than this share of the probe,
+/// and a volume this near none or all of it is settled only by proof.
+const AGREEMENT: f64 = 1e-6;
+
+/// Whether two axes are far enough from parallel that their round walls cross.
+fn askew(a: V3, b: V3) -> bool {
+    geom::norm(geom::cross(a, b)) >= 1e-12
+}
+
+/// The axes of a caster's cylinders.
+fn round_axes<'a>(rays: &'a RayCaster<'_>) -> impl Iterator<Item = V3> + 'a {
+    rays.faces
+        .iter()
+        .filter_map(|&f| match rays.part.faces[f].surface {
+            Surface::Cylinder { frame, .. } => Some(frame.z),
+            _ => None,
+        })
+}
+
+/// Whether slices along one common normal of two solids' cylinders miss nothing of what they
+/// share. The argument:
+///
+/// - Every face near the region is flat, or a cylinder whose axis lies across the normal. In a
+///   slice a flat face is a line and such a cylinder two parallel lines. So the section of what
+///   the solids share is made of polygons, and each of their corners is where two of these lines
+///   cross. All those crossings are breaks ([`curved::line_breaks`]), so between two breaks every
+///   chord is linear, and no polygon can lie unseen between them.
+/// - A polygon can only begin or end, as the slice moves, at the lowest or highest point of a
+///   piece of what is shared. That point is where a cylinder's wall turns (its sides, or its
+///   lowest line on a flat face), or on an edge of one solid: at a corner, where the edge turns,
+///   or where it goes through a face of the other. All these heights are breaks, for edges that
+///   are lines, circles or ellipses. Along the curve where two cylinders of different solids
+///   cross, the height turns only where one of the walls does. Two parallel cylinders cross in
+///   lines, level all along, and such a line ends on an edge.
+///
+/// So another kind of face near the region, another kind of edge (the curve where two cylinders
+/// of one solid meet), or an axis not across the normal makes this false. A cylinder along the
+/// normal would be a circle in the slice, and its axis fails the test.
+fn sliced_whole(a: &RayCaster<'_>, b: &RayCaster<'_>, region: &Bounds) -> bool {
+    let mut axes = Vec::new();
+    let region = Bounds {
+        min: region.min.map(|x| x - COORD_FLOOR),
+        max: region.max.map(|x| x + COORD_FLOOR),
+    };
+    for rays in [a, b] {
+        let part = rays.part;
+        for f in faces_meeting(rays, &region) {
+            match part.faces[f].surface {
+                Surface::Plane { .. } => {}
+                Surface::Cylinder { frame, .. } => axes.push(frame.z),
+                _ => return false,
+            }
+            let known = |&e: &usize| {
+                let edge = Polyline::in_part(part, e);
+                edge.straight
+                    || matches!(
+                        edge.curve,
+                        Some(Curve::Circle { .. } | Curve::Ellipse { .. })
+                    )
+            };
+            if !part.face_edges(f).iter().all(known) {
+                return false;
+            }
+        }
+    }
+    // The pair furthest from parallel gives the normal best.
+    let normal = axes
+        .iter()
+        .flat_map(|&u| axes.iter().map(move |&v| geom::cross(u, v)))
+        .max_by(|p, q| geom::norm(*p).total_cmp(&geom::norm(*q)))
+        .and_then(geom::unit);
+    normal.is_some_and(|n| {
+        axes.iter()
+            .all(|&z| geom::dot(z, n).abs() <= geom::SMOOTH_ARC_GAP)
+    })
+}
+
+/// The shared volume where a curved spline face, or a cone or torus across the slices, or a
+/// cylinder across one of the probe's own, comes near the probe: the ordinary passes cannot tell where such a face turns, so they refuse.
+/// None and all of the probe are never read off the lines, which can miss a small dome: they
+/// need every such face proved clear of the drawn-in probe ([`reach`]). Anything between needs
+/// two passes along different axes to agree. A volume past *limit* of the probe is returned as
+/// soon as one pass finds it: it can only refuse the caller's question.
+fn past_curved(solid: &Classifier<'_>, probe: &Probe<'_>, limit: f64) -> Option<f64> {
+    let rays = solid.rays();
+    if !solid.members.as_deref()?.is_empty() {
+        return None;
+    }
+    let (sb, pb) = (rays.bounds(), probe.bounds());
+    let region = overlap(&sb, &pb)?;
+    let faces = faces_meeting(rays, &region);
+    let whole_slices = matches!(probe, Probe::Solid(p) if sliced_whole(rays, p, &region));
+    let doubtful = |&f: &usize| match &rays.part.faces[f].surface {
+        Surface::Freeform { surface, .. } => !curved::planar(surface),
+        Surface::Cone { .. } | Surface::Torus { .. } | Surface::Offset(_) => true,
+        Surface::Cylinder { frame, .. } => {
+            whole_slices
+                && matches!(probe, Probe::Solid(p) if round_axes(p).any(|z| askew(z, frame.z)))
+        }
+        _ => false,
+    };
+    let (doubtful, plain): (Vec<usize>, Vec<usize>) = faces.iter().partition(|f| doubtful(f));
+    let crossing = doubtful
+        .iter()
+        .any(|&f| matches!(rays.part.faces[f].surface, Surface::Cylinder { .. }));
+    // Every line and point below trusts the faces' own trims, wherever on the solid they are.
+    let trims = |&f: &usize| {
+        let plain = matches!(
+            rays.part.faces[f].surface,
+            Surface::Plane { .. }
+                | Surface::Cylinder { .. }
+                | Surface::Cone { .. }
+                | Surface::Sphere { .. }
+        );
+        // On a spline surface closed in u or v rays and lines can miscount at the rim and the
+        // seam (#877): refuse until that is cured.
+        let (u, v) = rays.part.face_closed_spans(f);
+        let closed = matches!(rays.part.faces[f].surface, Surface::Freeform { .. })
+            && (u.is_finite() || v.is_finite());
+        plain || (!closed && rays.part.trims_read(f))
+    };
+    if doubtful.is_empty() || !rays.faces.iter().all(trims) {
+        return None;
+    }
+    let whole = probe_volume(probe).filter(|&v| v > 0.)?;
+    let hull = reach::Hull::of(probe);
+    let inset = hull.inset(sb.diagonal());
+    let proved = |f: &usize| matches!(reach::reach(rays.part, *f, &hull, inset, 0.), Some(None));
+    let clear: Vec<usize> = doubtful
+        .iter()
+        .copied()
+        .filter(|f| proved(f) || hollow::hollow(rays.part, *f, &hull, inset))
+        .collect();
+    let mut pieces: Vec<Vec<V3>> = Vec::new();
+    for f in doubtful.iter().filter(|f| !clear.contains(f)) {
+        if let Surface::Freeform { surface, .. } = &rays.part.faces[*f].surface {
+            pieces.extend(
+                reach::pieces(surface, &hull, inset)
+                    .iter()
+                    .map(|(net, ..)| {
+                        net.iter()
+                            .flatten()
+                            .map(|h| [0, 1, 2].map(|k| h[k] / h[3]))
+                            .collect()
+                    }),
+            );
+        }
+    }
+    let pass = |inset: f64, turn: u8| {
+        let free = Free {
+            clear: &clear,
+            crossing,
+            compared: clear.len() < doubtful.len(),
+            turn,
+            pieces: &pieces,
+        };
+        let (pair, _) = measured_in_frame(
+            solid,
+            probe,
+            (region, inset),
+            &|_| false,
+            false,
+            None,
+            (None, Some(free)),
+        )?;
+        Some(pair)
+    };
+    if clear.len() == doubtful.len() {
+        // With no face inside, the probe is all material or all air.
+        if plain.iter().all(proved) {
+            return match solid.classify(probe.inner_point()?) {
+                State::In => Some(whole),
+                State::Out => Some(0.),
+                State::On | State::Unknown => None,
+            };
+        }
+        let within = (0..3)
+            .all(|k| pb.min[k] >= sb.min[k] - COORD_FLOOR && pb.max[k] <= sb.max[k] + COORD_FLOOR);
+        let measured = |turn| match pass(inset, turn)? {
+            [0., _] => Some(0.),
+            [_, 0.] if within => Some(whole),
+            _ => Some(pass(0., turn)?[0]),
+        };
+        // Every turning height is known here, so a pass would do, but for edges that lie off
+        // their faces: lines at the height of such a crack miss a wall. So two passes along
+        // different axes must agree. None and all of the probe count only if both find exactly
+        // that.
+        let end = |v: f64| v == 0. || v == whole;
+        let mut seen: Vec<f64> = Vec::new();
+        for v in (0..3).filter_map(measured) {
+            let agrees =
+                |&&w: &&f64| v == w || !end(v) && !end(w) && (v - w).abs() <= AGREEMENT * whole;
+            if let Some(&w) = seen.iter().find(agrees) {
+                // Where cylinders cross, none and all are never read off the lines.
+                return (!crossing || !end(w)).then_some(w);
+            }
+            seen.push(v);
+        }
+        return None;
+    }
+    // Both passes could miss the same turn of a face of the probe's own.
+    let turns = |r: &RayCaster<'_>| {
+        r.faces.iter().any(|&f| match &r.part.faces[f].surface {
+            Surface::Freeform { surface, .. } => !curved::planar(surface),
+            Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Sphere { .. } => false,
+            _ => true,
+        })
+    };
+    if limit == 0. || matches!(probe, Probe::Solid(p) if turns(p)) {
+        return None;
+    }
+    // Whether the faces only cut a nick from a box: away from it the box is one piece without
+    // a boundary in it, so all material or all air.
+    let beside_one_spot = |spare: f64| {
+        let Probe::Box(b) = probe else { return false };
+        let mut spot = Bounds::empty();
+        for &f in &doubtful {
+            match reach::reach(rays.part, f, &hull, inset, spare) {
+                Some(held) => held.iter().for_each(|h| spot.merge(h)),
+                None => return false,
+            }
+        }
+        let across = (0..3)
+            .filter(|&k| spot.min[k] <= b.min[k] + inset && spot.max[k] >= b.max[k] - inset)
+            .count();
+        reach::volume(&spot) <= spare && across < 2 && plain.iter().all(proved)
+    };
+    let mut seen: Vec<f64> = Vec::new();
+    for turn in if crossing { [1, 2, 0] } else { [0, 2, 1] } {
+        let Some([m, _]) = pass(0., turn) else {
+            // Only the slices along the common normal miss nothing (`sliced_whole`).
+            if crossing && turn == 1 {
+                return None;
+            }
+            continue;
+        };
+        if m / whole > limit {
+            return Some(m);
+        }
+        let trusted = if crossing {
+            &seen[..seen.len().min(1)]
+        } else {
+            &seen[..]
+        };
+        if let Some(&v) = trusted
+            .iter()
+            .find(|&&v| (v - m).abs() <= AGREEMENT * whole)
+        {
+            let spare = AGREEMENT * whole;
+            let near = v <= spare || whole - v <= spare;
+            return (0. < v && v < whole && (!near || beside_one_spot(spare))).then_some(v);
+        }
+        seen.push(m);
+    }
+    None
+}
+
 /// As [`shared_in`], over the part of the probe within *region*.
 fn measured_in(
     solid: &Classifier<'_>,
@@ -1087,7 +1615,15 @@ fn measured_in(
     witness: bool,
     cut: CutRef<'_>,
 ) -> Option<(Pair, bool)> {
-    measured_in_frame(solid, probe, (region, inset), stop, witness, cut, None)
+    measured_in_frame(
+        solid,
+        probe,
+        (region, inset),
+        stop,
+        witness,
+        cut,
+        (None, None),
+    )
 }
 
 fn measured_in_frame(
@@ -1097,11 +1633,14 @@ fn measured_in_frame(
     stop: Stop<'_>,
     witness: bool,
     cut: CutRef<'_>,
-    remaining: Option<usize>,
+    (remaining, free): (Option<usize>, Option<Free<'_>>),
 ) -> Option<(Pair, bool)> {
     let retry = remaining.is_some();
     let rays = solid.rays();
     let members = solid.members.as_deref()?;
+    if !flat_edges_proved(rays) || matches!(probe, Probe::Solid(p) if !flat_edges_proved(p)) {
+        return None;
+    }
     let (sb, pb) = (rays.bounds(), probe.bounds());
     let whole = probe_volume(probe)?;
     // A probe whose box meets no face's box is wholly inside or wholly outside. Its centre lies
@@ -1119,12 +1658,15 @@ fn measured_in_frame(
         _ => None,
     };
     let planar = planar.as_ref().map(|(p, slabs)| (*p, slabs.as_slice()));
-    let mut mine = Side::of_solid(rays, &region, planar);
+    let mut mine = Side::of_solid(rays, &region, planar, free.map_or(&[], |f| f.clear));
     let mut theirs = match probe {
         Probe::Box(b) => Side::of_box(b),
-        Probe::Solid(p) => Side::of_solid(p, &region, None),
+        Probe::Solid(p) => Side::of_solid(p, &region, None, &[]),
         Probe::Prism(p) => Side::of_prism(p),
     };
+    if free.is_some_and(|f| f.crossing) {
+        (mine, theirs) = (mine.without_seams(), theirs.without_seams());
+    }
     // A fixed draw-in can consume a whole small body or a thin slab.
     // Keep it within both the local scale and the probe's calipers.
     let inset = if inset > 0. && members.is_empty() && (mine.curved || theirs.curved) {
@@ -1204,7 +1746,11 @@ fn measured_in_frame(
     };
     // With oblique barrels and a planar counterpart, slice along the
     // common normal. Preserve the middle half of even a very thin slab.
-    let strips = match (members.is_empty(), mine.curved, theirs.curved) {
+    let strips = match (
+        members.is_empty() && free.is_none_or(|f| f.turn == 0),
+        mine.curved,
+        theirs.curved,
+    ) {
         (true, true, false) => curved::strips(retry, &mine, &theirs),
         (true, false, true) => curved::strips(retry, &theirs, &mine),
         _ => None,
@@ -1264,6 +1810,51 @@ fn measured_in_frame(
     } else {
         (frame, (h0, h1), across, start, reach)
     };
+    // The same measurement with its lines, and its slices, along other axes.
+    let turned = free.map_or(0, |f| f.turn);
+    // Two cylinders across each other have their own three ways round. Slices along the common
+    // normal of the axes, where all show as strips, miss nothing (`sliced_whole`); lines along
+    // either axis, where one is a circle and the other a strip, check them.
+    let crossing = free.filter(|f| f.crossing).and_then(|_| {
+        // The pair furthest from parallel: the normal of a nearly parallel one is round-off.
+        let theirs: Vec<V3> = theirs.round_axes().collect();
+        let (u, v) = mine
+            .round_axes()
+            .flat_map(|u| theirs.iter().map(move |&v| (u, v)))
+            .max_by(|&(a, b), &(c, d)| {
+                let sine = |p, q| geom::norm(geom::cross(p, q));
+                sine(a, b).total_cmp(&sine(c, d))
+            })
+            .filter(|&(u, v)| askew(u, v))?;
+        let n = geom::unit(geom::cross(u, v))?;
+        Some(match turned {
+            1 => {
+                let y = geom::add(u, geom::scale(v, geom::dot(u, v).signum()));
+                let y = geom::unit(y)?;
+                (geom::cross(y, n), y, n)
+            }
+            2 => (n, u, geom::cross(n, u)),
+            _ => (n, v, geom::cross(n, v)),
+        })
+    });
+    let (frame, (h0, h1), across, start, reach) = if turned == 0 && crossing.is_none() {
+        (frame, (h0, h1), across, start, reach)
+    } else {
+        let Frame { x, y, z, .. } = frame;
+        let (x, y, z) = crossing.unwrap_or(if turned == 1 { (z, x, y) } else { (y, z, x) });
+        let range = |n| {
+            let (lo, hi) = span(&[region], n);
+            (lo + inset, hi - inset)
+        };
+        let (lo, hi) = span(&[sb, pb], y);
+        (
+            Frame { x, y, z, ..frame },
+            range(z),
+            range(x),
+            lo - 1.,
+            hi - lo + 2.,
+        )
+    };
     if h1 <= h0 || across.1 <= across.0 {
         return Some(([0.0, 0.0], false));
     }
@@ -1303,7 +1894,7 @@ fn measured_in_frame(
     let bad = || unres.get() || active.is_some_and(|s| s.doubt.get());
     let lines = Cell::new(0);
     let bounded = internal || curved;
-    let linear = strips.is_some();
+    let linear = strips.is_some() || crossing.is_some() && turned == 1;
     let (section, tool_section) = match strips {
         Some((_, pair)) if mine.curved => (pair, None),
         Some((_, pair)) => (None, pair),
@@ -1368,7 +1959,9 @@ fn measured_in_frame(
             return [0.0, 0.0];
         }
         if bounded {
-            let budget = if internal || curved_union {
+            let budget = if crossing.is_some() {
+                MAX_CROSSING_LINES
+            } else if internal || curved_union || free.is_some() {
                 MAX_UNION_LINES
             } else {
                 remaining.unwrap_or(MAX_CURVED_LINES)
@@ -1470,8 +2063,14 @@ fn measured_in_frame(
     } else {
         false
     };
+    if crossing.is_some() {
+        curved::outline_meets(&mine, &theirs, frame, &mut hs);
+    }
     if members.is_empty() && !mine.curved_faces.is_empty() && !theirs.curved_faces.is_empty() {
-        curved::contacts(&mine, &theirs, frame, &mut hs, &mut widths)?;
+        let known = curved::contacts(&mine, &theirs, frame, &mut hs, &mut widths);
+        if !free.is_some_and(|f| f.compared) {
+            known?;
+        }
     }
     let mut splines = curved::Splines::default();
     if curved {
@@ -1485,19 +2084,44 @@ fn measured_in_frame(
             &region,
         )?;
     }
-    let supported = !curved
-        || !members.is_empty()
-        || (curved::heights(&mine, &theirs, frame.z, &mut hs).is_some()
-            && curved::heights(&theirs, &mine, frame.z, &mut hs).is_some());
+    let supported = !curved || !members.is_empty() || {
+        let known = curved::heights(&mine, &theirs, frame.z, &mut hs)
+            & curved::heights(&theirs, &mine, frame.z, &mut hs);
+        known || free.is_some_and(|f| f.compared)
+    };
+    // Each spline piece's range of heights, and across the slices.
+    let pieces: Vec<(Span, Span)> = free
+        .into_iter()
+        .flat_map(|f| f.pieces)
+        .map(|points| {
+            let range = |n: V3| {
+                points
+                    .iter()
+                    .map(|&p| geom::dot(p, n))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), d| {
+                        (a.min(d), b.max(d))
+                    })
+            };
+            (range(frame.z), range(frame.x))
+        })
+        .collect();
+    hs.extend(pieces.iter().flat_map(|&((a, b), _)| [a, b]));
     // The inset needs only presence or absence on the open panels.
     // A sampled prism keeps every plane pair, but its chords are straight
     // in the ray query. Only a curved surface needs adaptive integration.
     let round = !mine.curved_faces.is_empty() || !theirs.curved_faces.is_empty();
+    // Two passes that need only agree to AGREEMENT can't use more than this. Round-off in a
+    // narrow panel would fail them otherwise.
+    let share = if crossing.is_some() {
+        1e-3 * AGREEMENT
+    } else {
+        2e-12
+    };
     let rule = if round && inset == 0. {
         // Scale the absolute error allowance with the volume of the
         // overlap box, so a change of length units rescales it cubically.
         Rule::Adaptive(
-            2e-12 * geom::sub(region.max, region.min).iter().product::<f64>(),
+            share * geom::sub(region.max, region.min).iter().product::<f64>(),
             unres,
         )
     } else {
@@ -1606,6 +2230,11 @@ fn measured_in_frame(
             curved::line_breaks(&mine, &theirs, frame, h, &mut ss);
         }
         splines.widths(frame, h, &mut ss);
+        for &((a, b), (l, r)) in &pieces {
+            if a <= h && h <= b {
+                ss.extend([l, r]);
+            }
+        }
         for shape in section.iter().chain(&tool_section) {
             shape.junction(h, &mut ss);
         }
@@ -1722,7 +2351,7 @@ fn measured_in_frame(
                 stop,
                 witness,
                 cut,
-                Some(MAX_CURVED_LINES - lines.get()),
+                (Some(MAX_CURVED_LINES - lines.get()), free),
             );
         }
         if let Some(s) = active {
@@ -2342,7 +2971,7 @@ fn line_edges<'a>(
     slabs: &[Slab],
 ) -> Vec<Polyline<'a>> {
     ids.filter(|&e| !box_misses_slabs(&rays.edge_boxes[e], slabs))
-        .map(|e| Polyline::of(&rays.part.edges[e]))
+        .map(|e| Polyline::in_part(rays.part, e))
         .collect()
 }
 
@@ -3360,6 +3989,588 @@ pub(crate) mod tests {
         assert!((v / 18.8721497126 - 1.).abs() < 1e-6, "{v}");
     }
 
+    fn fixture(name: &str) -> crate::Part {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        crate::step::read_step_file(&path).unwrap()
+    }
+
+    #[test]
+    fn a_spline_dome_is_empty_or_full_only_by_proof() {
+        // A 40 x 20 block under z = 10 + 1e-4 x (40 - x) y (20 - y), so 14 at the crest.
+        let part = fixture("spline_dome_block.step");
+        let body = Classifier::for_solid(&part, 0);
+        let boxed = |min, max| Probe::Box(Bounds { min, max });
+        for t in [1e-5, 1e-3] {
+            let above = boxed([10., 5., 14. + t], [30., 15., 16.]);
+            assert_eq!(common_volume(&body, &above), Some(0.), "{t}");
+            assert!(fills_at_most(&body, &above, 0.));
+            // One corner lies t under the dome, at (10, 5).
+            let below = boxed([10., 5., 12.], [14., 7., 12.25 - t]);
+            assert_eq!(common_volume(&body, &below), probe_volume(&below), "{t}");
+        }
+        // Wide boxes whose lines can all pass beside the crest: 49.3115 mm³ of it once read 0.
+        let (min, max) = (
+            [-1.8176699822743103, -2.4036309661833, 13.214414280493294],
+            [34.501386774632195, 16.717461263743644, 25.19586890669489],
+        );
+        let wide = boxed(min, max);
+        let whole = probe_volume(&wide).unwrap();
+        assert!(common_volume(&body, &wide).is_none_or(|v| (v - 49.3115).abs() < 1e-4 * whole));
+        assert!(!fills_at_most(&body, &wide, 0.));
+    }
+
+    /// The straight edges written as splines through *inner* (fractions of the chord, and the
+    /// same offset off it for all): degree 1, or 3 for two inner points of uneven weight.
+    fn with_splines(name: &str, inner: &[f64], off: f64) -> crate::Part {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name);
+        let mut part = crate::step::read_step_file(&path).unwrap();
+        for e in &mut part.edges {
+            if !matches!(e.curve, Curve::Line { .. }) {
+                continue;
+            }
+            let (a, b) = (e.start, e.end);
+            let mut points = vec![a];
+            points.extend(inner.iter().map(|t| {
+                let p = geom::add(a, geom::scale(geom::sub(b, a), *t));
+                geom::add(p, [0.4 * off, 0.8 * off, -0.4 * off])
+            }));
+            points.push(b);
+            let n = points.len();
+            let (degree, knots) = if n == 4 {
+                (3, vec![0., 0., 0., 0., 1., 1., 1., 1.])
+            } else {
+                let mid = (1..n - 1).map(|i| i as f64);
+                let end = (n - 1) as f64;
+                let knots = [0., 0.].into_iter().chain(mid).chain([end, end]);
+                (1, knots.collect())
+            };
+            let weights = (0..n).map(|i| 1. + i as f64).collect();
+            let curve = crate::nurbs::NurbsCurve::new(degree, points, weights, knots).unwrap();
+            e.curve = Curve::Nurbs(curve);
+            e.samples = crate::sampling::sample_edge(&e.curve, a, b, true, false);
+        }
+        part
+    }
+    const GUSSET: &str = "golden_gusset_rib_patterns.step";
+    const GUSSET_BOX: Bounds = Bounds {
+        min: [-36.78592, -14.3274, 3.84384],
+        max: [-19.355976, 12.792175, 17.3027232],
+    };
+
+    #[test]
+    fn a_spline_on_its_own_chord_is_a_line() {
+        // Random points give 2740.8 +- 1.8; without the edges' breaks it read 2698.3 (#944).
+        let probe = Probe::Box(GUSSET_BOX);
+        for inner in [&[][..], &[0.5], &[0.2, 0.7], &[0.25, 0.25, 0.8]] {
+            let part = with_splines(GUSSET, inner, 0.);
+            let v = common_volume(&Classifier::for_solid(&part, 0), &probe).unwrap();
+            assert!((v - 2738.0003228).abs() < 1e-6, "{inner:?}: {v}");
+            // Round solids side by side: nothing shared, and no answer before (#861).
+            let part = with_splines("stack.step", inner, 0.);
+            let rays = RayCaster::for_solid(&part, 1);
+            let body = Classifier::for_solid(&part, 0);
+            assert_eq!(
+                common_volume(&body, &Probe::Solid(rays)),
+                Some(0.),
+                "{inner:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nearly_straight_spline_between_flat_faces_is_their_common_line() {
+        let probe = Probe::Box(GUSSET_BOX);
+        let answer = |off| {
+            let part = with_splines(GUSSET, &[0.5], off);
+            common_volume(&Classifier::for_solid(&part, 0), &probe)
+        };
+        // The offset is 0.98 of `off` long.
+        let v = answer(0.9e-6).unwrap();
+        assert!((v - 2738.0003228).abs() < 1e-3, "{v}");
+        for off in [2e-6, 1e-4, 1.] {
+            assert_eq!(answer(off), None, "{off}");
+        }
+        // Vertices off the spline: the faces' trims and the line between them differ.
+        let mut part = with_splines(GUSSET, &[], 0.);
+        for e in &mut part.edges {
+            (e.start[0], e.end[0]) = (e.start[0] + 0.5, e.end[0] + 0.5);
+        }
+        assert_eq!(
+            common_volume(&Classifier::for_solid(&part, 0), &probe),
+            None
+        );
+        // One line in two pieces, whole or with a gap; and unclamped, so that it ends halfway
+        // between its first two control points and its last two.
+        let joined = [0., 0., 0.5, 0.5, 1., 1.];
+        for (degree, points, knots, whole) in [
+            (1, [0., 0.4, 0.4, 1.], &joined[..], true),
+            (1, [0., 0.4, 0.6, 1.], &joined, false),
+            (2, [0., 0.4, 0.6, 1.], &[0., 1., 2., 3., 4., 5., 6.], false),
+            (
+                2,
+                [-0.1, 0.1, 0.9, 1.1],
+                &[0., 1., 2., 3., 4., 5., 6.],
+                true,
+            ),
+        ] {
+            let mut part = with_splines(GUSSET, &[], 0.);
+            for e in &mut part.edges {
+                let (a, b) = (e.start, e.end);
+                let points = points.map(|t| geom::add(a, geom::scale(geom::sub(b, a), t)));
+                let (points, knots) = (points.to_vec(), knots.to_vec());
+                let curve =
+                    crate::nurbs::NurbsCurve::new(degree, points, vec![1.; 4], knots).unwrap();
+                e.curve = Curve::Nurbs(curve);
+            }
+            let v = common_volume(&Classifier::for_solid(&part, 0), &probe);
+            assert_eq!(v.is_some(), whole, "{degree} {knots:?}: {v:?}");
+            assert!(v.is_none_or(|v| (v - 2738.0003228).abs() < 1e-6), "{v:?}");
+        }
+        // Beyond its end and back.
+        let part = with_splines(GUSSET, &[0.4, 1.3], 0.);
+        assert_eq!(
+            common_volume(&Classifier::for_solid(&part, 0), &probe),
+            None
+        );
+    }
+
+    #[test]
+    fn nearly_parallel_faces_have_no_certain_common_line() {
+        // 100 mm from the origin, the round-off of the line passes the floor at 3.6e-7 rad.
+        for (angle, certain) in [(1e-5, true), (5e-7, true), (2e-7, false), (0.9e-9, false)] {
+            let mut part = with_splines(GUSSET, &[], 0.);
+            let e = (0..part.edges.len())
+                .find(|&e| matches!(part.edge_faces()[e][..], [_, _]))
+                .unwrap();
+            let &[f, g] = part.edge_faces()[e].as_slice() else {
+                unreachable!()
+            };
+            let (a, x) = ([100., 0., 0.], [1., 0., 0.]);
+            for (face, t) in [(f, 0.), (g, angle)] {
+                let (s, c) = f64::sin_cos(t);
+                part.faces[face].surface = Surface::Plane {
+                    frame: Frame::new(a, x, [0., c, s], [0., -s, c]),
+                };
+            }
+            let b = [90., 0., 0.];
+            (part.edges[e].start, part.edges[e].end) = (a, b);
+            part.edges[e].curve = Curve::Nurbs(
+                crate::nurbs::NurbsCurve::new(1, vec![a, b], vec![1.; 2], vec![0., 0., 1., 1.])
+                    .unwrap(),
+            );
+            assert_eq!(on_common_line(&part, e), certain, "{angle}");
+        }
+    }
+
+    /// Two rods of radius 10 and length 400: the second turned by *angle* about the common
+    /// normal of the axes and moved by *apart* along it, both then tilted. Their seams first
+    /// lie on that normal, and are turned from it by *seams* about each rod's own axis.
+    fn rods(angle: f64, apart: f64, seams: [f64; 2]) -> [crate::Part; 2] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/rejected_cylinder.step");
+        let part = crate::step::read_step_file(&path).unwrap();
+        let end = (0..part.faces.len())
+            .find(|&f| matches!(part.faces[f].surface, Surface::Plane { .. }))
+            .unwrap();
+        let Surface::Plane { frame } = part.faces[end].surface else {
+            unreachable!()
+        };
+        let along = |l: f64| geom::scale(frame.z, l);
+        let rod = crate::sweep::extrude_face(&part, end, along(-200.), along(400.)).unwrap();
+        let (s, c) = angle.sin_cos();
+        let b = rod.solid_bounds(0);
+        let mid = geom::scale(geom::add(b.min, b.max), 0.5);
+        let mut turn = [[1., 0., 0., 0.], [0., c, -s, 0.], [0., s, c, 0.]];
+        for (k, row) in turn.iter_mut().enumerate() {
+            row[3] = mid[k] - (0..3).map(|j| row[j] * mid[j]).sum::<f64>();
+        }
+        turn[0][3] += apart;
+        let (s, c) = 0.7f64.sin_cos();
+        let (t, d) = 0.4f64.sin_cos();
+        let tilt = [
+            [c, -s * d, s * t, 0.],
+            [s, c * d, -c * t, 0.],
+            [0., t, d, 0.],
+        ];
+        let [one, two] = seams.map(|t| {
+            let (s, c) = t.sin_cos();
+            let spin = [[c, -s, 0., 0.], [s, c, 0., 0.], [0., 0., 1., 0.]];
+            rod.transformed(&spin).unwrap()
+        });
+        [
+            one.transformed(&tilt).unwrap(),
+            two.transformed(&turn).unwrap().transformed(&tilt).unwrap(),
+        ]
+    }
+
+    /// Radius 10: the chords' product along the common normal, by the midpoint rule in an angle.
+    fn rods_share(angle: f64, apart: f64) -> f64 {
+        let (lo, hi, n) = (apart - 10., 10., 100_000);
+        let slab = |i: usize| {
+            let t = PI * (i as f64 + 0.5) / n as f64;
+            let y = lo + 0.5 * (hi - lo) * (1. - t.cos());
+            let chords = (100. - y * y).max(0.) * (100. - (y - apart).powi(2)).max(0.);
+            chords.sqrt() * t.sin()
+        };
+        (0..n).map(slab).sum::<f64>() * 2. * (hi - lo) * PI / n as f64 / angle.sin()
+    }
+
+    #[test]
+    fn crossed_rods_share_what_two_directions_agree_on() {
+        // A seam on an outline, just beside one, and anywhere. A point sampled on a rim close to an
+        // outline can cost an answer.
+        let (mut asked, mut answered) = (0, 0);
+        let seams = [[0., 0.], [1e-3, -1e-3], [0.7, 2.4]];
+        let pairs = [(PI / 2., 0.), (0.3, 0.), (1.1, 7.), (2.5, 12.), (0.9, 16.)];
+        for ((angle, apart), seams) in pairs.into_iter().flat_map(|p| seams.map(|s| (p, s))) {
+            let [a, b] = rods(angle, apart, seams);
+            let exact = rods_share(angle, apart);
+            for (body, tool) in [(&a, &b), (&b, &a)] {
+                let body = Classifier::for_solid(body, 0);
+                let probe = Probe::Solid(RayCaster::for_solid(tool, 0));
+                asked += 1;
+                let Some(v) = common_volume(&body, &probe) else {
+                    continue;
+                };
+                answered += 1;
+                assert!(
+                    (v / exact - 1.).abs() < 1e-6,
+                    "{angle} {apart}: {v} for {exact}"
+                );
+                let share = exact / probe_volume(&probe).unwrap();
+                assert!(fills_at_most(&body, &probe, share * 1.01));
+                assert!(!fills_at_most(&body, &probe, share * 0.99));
+                assert!(!fills_at_most(&body, &probe, 0.));
+            }
+        }
+        assert!(answered + 2 >= asked, "{answered} of {asked}");
+        // 16/3 r³.
+        assert!((rods_share(PI / 2., 0.) - 16000. / 3.).abs() < 1e-3);
+    }
+
+    /// A box overlaps a plate, and a pin of the one crosses a post of the other elsewhere. Two
+    /// directions once agreed on a wrong value: seen along the pin, the heights where its circle
+    /// meets the sides of the post were no breaks. So each direction is asked by itself.
+    #[test]
+    fn every_direction_alone_measures_a_pin_across_a_post() {
+        for (name, exact) in [
+            ("pin_across_post_1", 44.6573222689),
+            ("pin_across_post_2", 0.1242386627338),
+        ] {
+            let [a, b] = ["a", "b"].map(|s| fixture(&format!("{name}_{s}.step")));
+            for (body, tool) in [(&a, &b), (&b, &a)] {
+                let body = Classifier::for_solid(body, 0);
+                let probe = Probe::Solid(RayCaster::for_solid(tool, 0));
+                let region = overlap(&body.rays().bounds(), &probe.bounds()).unwrap();
+                for turn in 0..3 {
+                    let free = Free {
+                        clear: &[],
+                        crossing: true,
+                        compared: true,
+                        turn,
+                        pieces: &[],
+                    };
+                    let (pair, _) = measured_in_frame(
+                        &body,
+                        &probe,
+                        (region, 0.),
+                        &|_| false,
+                        false,
+                        None,
+                        (None, Some(free)),
+                    )
+                    .unwrap();
+                    let v = pair[0];
+                    assert!((v / exact - 1.).abs() < 1e-8, "{name} {turn}: {v}");
+                }
+                let v = common_volume(&body, &probe).unwrap();
+                assert!((v / exact - 1.).abs() < 1e-8, "{name}: {v}");
+            }
+        }
+    }
+
+    /// Solids that cross at one place and meet slightly at another. Two directions both missed the
+    /// second place, agreed, and gave too little: 117.96218 for 118.02377 mm³ on `cylinders_1`.
+    #[test]
+    fn a_second_small_meeting_is_measured_or_gives_no_answer() {
+        let names = |kind: &str, n: usize| (1..=n).map(|i| format!("{kind}_{i}")).collect();
+        let names: [Vec<String>; 4] = [
+            names("cylinders", 7),
+            names("cone", 1),
+            names("ball", 2),
+            names("ball_elsewhere", 2),
+        ];
+        let exact = |name: &str| match name {
+            // Lines on a grid of 2500 x 2500 in three directions: 31.1759(19) and 8.50806(1).
+            "ball_elsewhere_1" => Some(31.176163),
+            "ball_elsewhere_2" => Some(8.508062),
+            "ball_1" => Some(0.158184),
+            _ => None,
+        };
+        for name in names.concat() {
+            let [a, b] = ["a", "b"].map(|s| fixture(&format!("second_meeting/{name}_{s}.step.gz")));
+            for (body, tool) in [(&a, &b), (&b, &a)] {
+                let body = Classifier::for_solid(body, 0);
+                let probe = Probe::Solid(RayCaster::for_solid(tool, 0));
+                let v = common_volume(&body, &probe);
+                assert!(!fills_at_most(&body, &probe, 0.), "{name}");
+                match exact(&name) {
+                    Some(e) => {
+                        assert!(v.is_none_or(|v| (v / e - 1.).abs() < 1e-4), "{name}: {v:?}")
+                    }
+                    None => assert_eq!(v, None, "{name}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn touching_solids_share_nothing_by_proof() {
+        // Rods side by side across each other, just clear, touching and 1e-7 mm deep.
+        for apart in [20.001, 20., 20. - 1e-7] {
+            let [a, b] = rods(1.1, apart, [0.7, 2.4]);
+            for (body, tool) in [(&a, &b), (&b, &a)] {
+                let body = Classifier::for_solid(body, 0);
+                let probe = Probe::Solid(RayCaster::for_solid(tool, 0));
+                assert_eq!(common_volume(&body, &probe), Some(0.), "{apart}");
+                assert!(fills_at_most(&body, &probe, 0.), "{apart}");
+                assert!(!fills_at_most(&body, &probe, -1.), "{apart}");
+            }
+        }
+        // 1e-5 mm deep is no touch.
+        let [a, b] = rods(1.1, 20. - 1e-5, [0.7, 2.4]);
+        let body = Classifier::for_solid(&a, 0);
+        let probe = Probe::Solid(RayCaster::for_solid(&b, 0));
+        assert_eq!(common_volume(&body, &probe), None);
+        assert!(!fills_at_most(&body, &probe, 0.));
+    }
+
+    #[test]
+    fn a_shared_volume_too_small_to_tell_from_none_gives_no_answer() {
+        // The agreement limit is 0.126 mm³ of these rods' 125,664.
+        let mut seen = [0; 2];
+        for i in 0..24 {
+            let apart = 19.8 + 0.008 * i as f64;
+            let [a, b] = rods(PI / 2., apart, [0.7, 2.4]);
+            let exact = rods_share(PI / 2., apart);
+            let body = Classifier::for_solid(&a, 0);
+            let probe = Probe::Solid(RayCaster::for_solid(&b, 0));
+            let limit = AGREEMENT * probe_volume(&probe).unwrap();
+            let v = common_volume(&body, &probe);
+            assert!(!fills_at_most(&body, &probe, 0.), "{apart}");
+            if exact > 2. * limit {
+                seen[0] += 1;
+                assert!(
+                    v.is_some_and(|v| (v - exact).abs() < limit),
+                    "{apart}: {v:?}, {exact}"
+                );
+            } else if exact < 0.5 * limit {
+                seen[1] += 1;
+                assert_eq!(v, None, "{apart}: {exact}");
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 3), "{seen:?}");
+    }
+
+    #[test]
+    fn a_box_in_a_spline_bar_keeps_the_flat_end_across_it() {
+        // Radius 15, z from 0 to 40, the round side two B-spline surfaces.
+        let part = fixture("spline_halves_bar.step");
+        let body = Classifier::for_solid(&part, 0);
+        let segment = |x: f64| 225. * (x / 15.).acos() - x * (225. - x * x).sqrt();
+        for (min, max, expected) in [
+            // Clear of the side, but the end z = 40 crosses it: neither empty nor full.
+            ([-6., -4., 35.], [-1., 4., 45.], 200.),
+            ([-20., -20., -5.], [20., 20., 45.], 9000. * PI),
+            // The slice beyond x = 9.
+            ([9., -20., 10.], [20., 20., 30.], 20. * segment(9.)),
+        ] {
+            for probe in [
+                Probe::Box(Bounds { min, max }),
+                Probe::Prism(box_prism(min, max)),
+            ] {
+                let v = common_volume(&body, &probe).unwrap();
+                assert!((v / expected - 1.).abs() < 1e-7, "{v} for {expected}");
+            }
+        }
+    }
+
+    /// A block as a probe, top down over the middle of the round bar's end at z = 40, its tip
+    /// *deep* below it.
+    fn upside_down(name: &str, tip: V3, deep: f64) -> crate::Part {
+        let turned = [
+            [1., 0., 0., -tip[0]],
+            [0., -1., 0., tip[1]],
+            [0., 0., -1., 40. - deep + tip[2]],
+        ];
+        fixture(name).transformed(&turned).unwrap()
+    }
+
+    #[test]
+    fn a_probe_with_a_spline_dome_of_its_own_is_not_read_as_empty() {
+        // The probe's dome dips into the bar's flat end; the bar's spline side is near, but
+        // clear. The first tip is flat enough for lines to pass beside it; the second is a spike
+        // 0.6 mm wide that a search for the probe's extremes can miss.
+        let part = fixture("spline_halves_bar.step");
+        let body = Classifier::for_solid(&part, 0);
+        for (name, tip, deep) in [
+            ("spline_dome_block.step", [20., 10., 14.], 0.5),
+            ("spline_dome_block.step", [20., 10., 14.], 0.1),
+            ("spline_spike_block.step", [17.5, 8.5, 12.25], 1.),
+        ] {
+            let tool = upside_down(name, tip, deep);
+            let probe = Probe::Solid(RayCaster::for_solid(&tool, 0));
+            assert!(
+                common_volume(&body, &probe).is_none_or(|v| v > 0.),
+                "{name} {deep}"
+            );
+            assert!(!fills_at_most(&body, &probe, 0.), "{name} {deep}");
+        }
+    }
+
+    #[test]
+    fn a_closed_spline_side_gives_no_answer_without_proof() {
+        // The same bar with its side one B-spline surface, closed in u (#877). Any answer beside
+        // it must be right; none is given today.
+        let part = fixture("spline_round_bar.step");
+        let body = Classifier::for_solid(&part, 0);
+        for (min, max, share) in [
+            ([-15.5, -1., 10.], [-14., 1., 12.], None),
+            ([12., 9.5, 10.], [14., 11., 12.], Some(0.)),
+            ([12., 1., 10.], [14., 5., 12.], Some(1.)),
+            ([12., 1., -1.], [14., 5., -0.1], Some(0.)),
+        ] {
+            let probe = Probe::Box(Bounds { min, max });
+            let whole = probe_volume(&probe).unwrap();
+            let got = common_volume(&body, &probe).map(|v| v / whole);
+            match share {
+                Some(share) => assert!(got.is_none_or(|v| (v - share).abs() < 1e-9), "{got:?}"),
+                None => assert!(got.is_none_or(|v| 0.1 < v && v < 0.9), "{got:?}"),
+            }
+            assert!(!fills_at_most(&body, &probe, 0.) || share == Some(0.));
+        }
+    }
+
+    #[test]
+    fn a_rim_off_its_face_leaves_the_pocket_empty_but_a_lip_does_not() {
+        // A 12 x 6 pocket down to z = 5 in both, 0.01 mm declared. The rim of the first lies up to
+        // 0.00999 mm off the curved face; in the second a lip 0.005 mm wide stands into the mouth
+        // from z = 8 up.
+        let mouth = Probe::Box(Bounds {
+            min: [14., 7., 5.],
+            max: [26., 13., 25.],
+        });
+        let part = fixture("arch_rim_off_the_face.step");
+        let body = Classifier::for_solid(&part, 0);
+        assert_eq!(common_volume(&body, &mouth), Some(0.));
+        assert!(fills_at_most(&body, &mouth, 0.));
+        let part = fixture("arch_lip_in_the_mouth.step");
+        let body = Classifier::for_solid(&part, 0);
+        // The lip holds 0.005 x 6 x 5.64, to a twentieth.
+        assert!(common_volume(&body, &mouth).is_none_or(|v| (v / 0.1692 - 1.).abs() < 0.05));
+        assert!(!fills_at_most(&body, &mouth, 0.));
+    }
+
+    #[test]
+    fn an_opening_under_a_face_off_its_edges_reads_no_volume() {
+        // A 14 x 8 opening right through the block, whose curved face lies 0.008 or 0.002 mm off
+        // its own edges, 0.01 declared. Lines along one axis alone found 0.9 mm³ and 0.1 mm³.
+        let opening = Probe::Box(Bounds {
+            min: [13., 6., -5.],
+            max: [27., 14., 25.],
+        });
+        for name in [
+            "arch_face_off_its_edges_8.step",
+            "arch_face_off_its_edges_2.step",
+        ] {
+            let part = fixture(name);
+            let body = Classifier::for_solid(&part, 0);
+            assert!(
+                common_volume(&body, &opening).is_none_or(|v| v == 0.),
+                "{name}"
+            );
+        }
+    }
+
+    fn corner_wedge() -> crate::Part {
+        flat_prism_part(&[[3.2, 3.2], [4., 3.2], [3.2, 4.]], 3.2, 4.)
+    }
+
+    #[test]
+    fn a_wedge_above_a_dome_is_empty_whatever_lies_far_away() {
+        // Under the wedge the dome reaches z = 10.6 at most.
+        let wedge = flat_prism_part(&[[1., 1.], [3., 1.], [1., 3.]], 11., 13.);
+        let probe = Probe::Solid(RayCaster::for_solid(&wedge, 0));
+        let far = box_part([100.; 3], [101.; 3]);
+        let mut part = compound([far, fixture("spline_dome_block.step")]);
+        let empty = |p: &crate::Part| fills_at_most(&Classifier::new(p), &probe, 0.);
+        assert!(empty(&part));
+        // Lines cannot meet a face of the far block: that solid is not proved to stay out.
+        part.faces[0].surface = Surface::Other { kind: "TEST" };
+        assert!(!empty(&part));
+    }
+
+    #[test]
+    fn a_wedge_that_solids_share_is_not_empty() {
+        let wedge = corner_wedge();
+        let probe = Probe::Solid(RayCaster::for_solid(&wedge, 0));
+        let block = |x0, x1| box_part([x0, 3., 3.], [x1, 5., 5.]);
+        for parts in [
+            // The same block twice, blocks that overlap or meet inside the wedge, and one that
+            // is the wedge itself.
+            [block(3., 5.), block(3., 5.)],
+            [block(3., 3.5), block(3.3, 5.)],
+            [block(3., 3.5), block(3.5, 5.)],
+            [corner_wedge(), corner_wedge()],
+            [test_ball([0.; 3], 7.), test_ball([0.; 3], 7.)],
+            [test_ball([0.; 3], 5.6), block(20., 21.)],
+        ] {
+            let part = compound(parts);
+            assert!(!fills_at_most(&Classifier::new(&part), &probe, 0.));
+        }
+        // A box without its top, the wedge across the opening, and a dome beside it. Its shell is
+        // open, so asked by itself it could read as empty.
+        let mut open = box_part([-0.95, -0.85, 0.35], [0.4, 1.2, 1.45]);
+        open.faces
+            .retain(|f| !matches!(f.surface, Surface::Plane { frame } if frame.origin[2] > 1.4 && frame.z[2].abs() > 0.5));
+        assert_eq!(open.faces.len(), 5);
+        let beside = [[1., 0., 0., -0.75], [0., 1., 0., -0.8], [0., 0., 1., -10.4]];
+        let dome = fixture("spline_dome_block.step")
+            .transformed(&beside)
+            .unwrap();
+        let part = compound([open, dome]);
+        let wedge = flat_prism_part(&[[0., 0.1], [-0.45, 0.1], [0.3, -0.5]], 0.5, 2.05);
+        let probe = Probe::Solid(RayCaster::for_solid(&wedge, 0));
+        assert!(!fills_at_most(&Classifier::new(&part), &probe, 0.));
+    }
+
+    #[test]
+    fn a_hump_on_the_face_is_told_from_one_cut_away() {
+        // Two equal humps on one spline face, 11.875 high; an opening right through, with its
+        // rim on the walls of the first box, takes the top of the first. Above z = 11.6 the
+        // surface is in two pieces: one off the face, one on it.
+        let part = fixture("two_humps_one_cut_open.step");
+        let body = Classifier::for_solid(&part, 0);
+        let boxed = |x1, z0| {
+            Probe::Box(Bounds {
+                min: [8.5, 6., z0],
+                max: [x1, 14., 16.],
+            })
+        };
+        for z0 in [11.6, 5.] {
+            let opening = boxed(15.5, z0);
+            assert_eq!(common_volume(&body, &opening), Some(0.), "{z0}");
+            assert!(fills_at_most(&body, &opening, 0.), "{z0}");
+        }
+        let both = boxed(38., 11.6);
+        assert!(common_volume(&body, &both).is_none_or(|v| v > 1.));
+        assert!(!fills_at_most(&body, &both, 0.));
+    }
+
     #[test]
     fn thin_slabs_through_equal_barrels() {
         // Two length-10 cylinders of radius 1 along x and z. Their
@@ -4066,7 +5277,7 @@ pub(crate) mod tests {
         let solid = Classifier::new(&part);
         let prism = polygon_prism_probe(30, [6.0, 2.5], 7.0, true);
         let region = overlap(&solid.rays().bounds(), &prism.bounds()).unwrap();
-        let mine = Side::of_solid(solid.rays(), &region, None).with_extents();
+        let mine = Side::of_solid(solid.rays(), &region, None, &[]).with_extents();
         let theirs = Side::of_prism(&prism).with_extents();
         let z = [0.0, 0.0, 1.0];
         let pairs = live_pairs(&mine, &theirs, z, (0.5, 19.5));

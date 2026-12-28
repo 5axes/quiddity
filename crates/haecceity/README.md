@@ -213,6 +213,9 @@ for solid in 0..part.solids.len() {
 }
 ```
 
+A solid whose faces don't close well enough has no volume. `Part::solid_gaps` tells how wide the
+gaps are and how much surface it takes to close them, for such a solid too.
+
 *Haecceity* is "thisness": the particular thing itself, as *quiddity* is "whatness".
 
 Licensed under Apache-2.0. Source and issues: <https://github.com/pzfreo/quiddity>.
@@ -253,6 +256,12 @@ checks the whole source.
 The common hash includes the original header bytes followed by the common range bytes.
 Incompatible manifests report both reader versions; haecceity records only its own version.
 Gzip sources can be scanned, but range reads refuse them.
+
+A product that needs a damaged record is listed with `refused` set and without faces or edges;
+`refusals` says why, with `damaged` set. The other products are listed and read as usual. Damage
+in the assembly structure, in a placement or inside shared geometry refuses the file, as does
+damage in every product. Finding out takes three more passes
+over the source, however many products are damaged.
 
 Only contexts/units that several products' definitions or shape representations share go to
 `common`; it does not grow with the number of products or sub-assemblies. A context and its

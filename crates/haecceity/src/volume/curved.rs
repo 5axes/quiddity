@@ -138,7 +138,7 @@ pub(super) fn axes(a: &Side<'_>, b: &Side<'_>, probe: &Probe<'_>, inset: f64) ->
 // A planar control net has no isolated interior support point. Its trim
 // already supplies the extrema. A sampled maximum on a general spline (also
 // used for surfaces of revolution) cannot certify a slab empty.
-fn planar(s: &crate::nurbs::NurbsSurface) -> bool {
+pub(super) fn planar(s: &crate::nurbs::NurbsSurface) -> bool {
     let p = s.control_points[0][0];
     let points = || s.control_points.iter().flatten().map(|&q| sub(q, p));
     let Some(u) = points().find_map(unit) else {
@@ -400,18 +400,24 @@ fn rim_contacts((p, u, v): (V3, V3, V3), face: &Surface, z: V3, hs: &mut Vec<f64
     Some(())
 }
 
-pub(super) fn heights(side: &Side<'_>, other: &Side<'_>, z: V3, hs: &mut Vec<f64>) -> Option<()> {
+/// Adds the heights along *z* where a section of the side's curved faces can turn. False when
+/// some face's are not known: a curved spline, or a cone or torus across *z*.
+pub(super) fn heights(side: &Side<'_>, other: &Side<'_>, z: V3, hs: &mut Vec<f64>) -> bool {
+    let mut known = true;
     for e in &side.edges {
         let Some(curve) = e.curve else { continue };
         if matches!(curve, Curve::Nurbs(_)) {
             continue;
         }
-        let (p, u, v) = conic(curve)?;
+        let Some((p, u, v)) = conic(curve) else {
+            known = false;
+            continue;
+        };
         let r = dot(z, u).hypot(dot(z, v));
         hs.extend([dot(p, z) - r, dot(p, z) + r]);
         if r > PARALLEL {
             for face in faces(other) {
-                rim_contacts((p, u, v), face, z, hs)?;
+                known &= rim_contacts((p, u, v), face, z, hs).is_some();
             }
             for &(n, d, ..) in &other.planes {
                 if let Some(ps) = intersections(curve, n, d) {
@@ -453,10 +459,14 @@ pub(super) fn heights(side: &Side<'_>, other: &Side<'_>, z: V3, hs: &mut Vec<f64
                 continue;
             }
             Surface::Freeform { ref surface, .. } if planar(surface) => continue,
-            _ => return None,
+            _ => {
+                known = false;
+                continue;
+            }
         };
         if !matches!(s, Surface::Sphere { .. }) && norm(cross(c.z, z)) > PARALLEL {
-            return None;
+            known = false;
+            continue;
         }
         let h = dot(c.origin, z);
         if minor > 0. {
@@ -483,7 +493,7 @@ pub(super) fn heights(side: &Side<'_>, other: &Side<'_>, z: V3, hs: &mut Vec<f64
             }
         }
     }
-    Some(())
+    known
 }
 
 pub(super) fn widths(
@@ -801,7 +811,8 @@ impl BallSector {
                 Surface::Torus { frame, .. } => Some(frame),
                 _ => None,
             })?;
-        let section = |r: &RayCaster<'_>| Section::of(&Side::of_solid(r, &r.bounds(), None), frame);
+        let section =
+            |r: &RayCaster<'_>| Section::of(&Side::of_solid(r, &r.bounds(), None, &[]), frame);
         let Section::Round {
             major,
             radius: minor,
@@ -1647,6 +1658,50 @@ fn meridian_contacts(one: &Surface, two: &Surface, z: V3, hs: &mut Vec<f64>) -> 
         }
     }
     Some(())
+}
+
+/// Adds the heights where outlines meet, seen along the lines: circles of the cylinders that run
+/// that way, and the sides of the strips the others show as.
+pub(super) fn outline_meets(a: &Side<'_>, b: &Side<'_>, frame: Frame, hs: &mut Vec<f64>) {
+    let Frame { x, y, z, .. } = frame;
+    let (mut circles, mut lines) = (Vec::new(), Vec::new());
+    for s in faces(a).chain(faces(b)) {
+        let Surface::Cylinder { frame: c, radius } = *s else {
+            continue;
+        };
+        if let Some(n) = unit(cross(c.z, y)).filter(|_| norm(cross(c.z, y)) > PARALLEL) {
+            let at = dot(c.origin, n);
+            lines.extend([-radius, radius].map(|r| (dot(n, x), dot(n, z), at + r)));
+        } else {
+            circles.push(Circle {
+                x: dot(c.origin, x),
+                y: dot(c.origin, z),
+                r: radius,
+            });
+        }
+    }
+    for (i, &(p, q, d)) in lines.iter().enumerate() {
+        for c in &circles {
+            let off = d - p * c.x - q * c.y;
+            if off.abs() < c.r {
+                let half = ((c.r - off) * (c.r + off)).sqrt();
+                hs.extend([-half, half].map(|t| c.y + q * off + p * t));
+            }
+        }
+        for &(u, v, e) in &lines[..i] {
+            let det = p * v - q * u;
+            if det.abs() > PARALLEL {
+                hs.push((p * e - u * d) / det);
+            }
+        }
+    }
+    for (i, a) in circles.iter().enumerate() {
+        for b in &circles[..i] {
+            if let Some(points) = a.meets(*b) {
+                hs.extend(points.map(|(_, h)| h));
+            }
+        }
+    }
 }
 
 // Where two parallel barrels meet, their common generators are corners

@@ -341,4 +341,123 @@ mod tests {
             }
         }
     }
+
+    /// #714: a flat wall is one wall however it is divided, but only over its own rectangle: slots
+    /// (width, length) and pockets (width, length, depth).
+    #[test]
+    fn walls_however_divided_are_one() {
+        let four = vec![[2., 10.]; 4];
+        for (name, slots, pockets) in [
+            ("diagonal", four.clone(), vec![]),
+            ("diagonal_turned_6_decimals", four.clone(), vec![]),
+            ("curved_spline", four, vec![]),
+            ("grid_slot", vec![[2., 10.]], vec![]),
+            ("split_pocket", vec![], vec![[4., 10., 3.]]),
+            ("step", vec![], vec![]),
+            ("gap", vec![[2., 6.], [2., 7.]], vec![]),
+            (
+                "groove_between_same_width",
+                vec![[2., 8.], [2., 8.]],
+                vec![[2., 4., 2.]],
+            ),
+            ("two_depths", vec![[2., 9.]], vec![]),
+            ("stepped_pocket", vec![], vec![[6., 10., 3.]]),
+            ("pocket_in_pocket", vec![], vec![[10., 12., 3.]]),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/divided_walls/{name}.step.gz"));
+            let mut part = crate::read_step_file(&path).unwrap();
+            let turned = name.contains("turned");
+            if turned {
+                let frame = crate::frames::infer_part_frame(&part).unwrap();
+                part = part.transformed(&frame.normalisation()).unwrap();
+            }
+            let found = crate::features::inventory(&part).unwrap().accepted();
+            let off = if turned { 1e-5 } else { 1e-6 };
+            let near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < off);
+            let mut read: Vec<_> = found.slots.iter().map(|s| [s.width, s.length]).collect();
+            read.sort_by(|a, b| a[1].total_cmp(&b[1]));
+            assert!(
+                read.len() == slots.len() && read.iter().zip(&slots).all(|(a, b)| near(a, b)),
+                "{name}: {read:?}"
+            );
+            let read: Vec<_> = (found.pockets.iter())
+                .map(|p| [p.width, p.length, p.depth])
+                .collect();
+            assert!(
+                read.len() == pockets.len() && read.iter().zip(&pockets).all(|(a, b)| near(a, b)),
+                "{name}: {read:?}"
+            );
+            // Only the stepped wall leaves half walls, and no piece of a divided wall is read as
+            // the ring of a pocket of its own. The upper pockets of the last two are rings, with a
+            // floor of their own; no pocket read from a piece of a wall takes their place.
+            assert!(name == "step" || found.channels.is_empty(), "{name}");
+            let rings: Vec<_> = (found.prismatic_pockets.iter())
+                .map(|p| (p.sides, p.depth))
+                .collect();
+            let upper = match name {
+                "stepped_pocket" => vec![(5, 4.)],
+                "pocket_in_pocket" => vec![(4, 4.)],
+                _ => vec![],
+            };
+            assert_eq!(rings, upper, "{name}");
+        }
+    }
+
+    /// #998: arms are joined where nothing at all is left in the gap, and not over a floor of
+    /// 0.01 mm, wherever the part stands: slots (width, length).
+    #[test]
+    fn slot_arms_are_one_slot_only_over_an_empty_gap() {
+        let (s, c) = (0.5, 0.75_f64.sqrt());
+        let (thin, crossed, leaning) =
+            ([[2., 8.], [2., 8.]], [[4., 40.], [10., 40.]], [[5.28, 60.]]);
+        for (name, slots) in [
+            ("thin_floor", &thin[..]),
+            ("crossed", &crossed[..]),
+            ("leaning_channel_six_decimals", &leaning[..]),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/slot_arms/{name}.step.gz"));
+            let part = crate::read_step_file(&path).unwrap();
+            for (place, motion) in [
+                (
+                    "as made",
+                    [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
+                ),
+                (
+                    "32 mm up",
+                    [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 32.]],
+                ),
+                (
+                    "turned by 90 degrees and far off",
+                    [
+                        [0., -1., 0., 1000.3],
+                        [1., 0., 0., -517.1],
+                        [0., 0., 1., 88.8],
+                    ],
+                ),
+                (
+                    "turned by 30 degrees",
+                    [[c, -s, 0., 0.], [s, c, 0., 0.], [0., 0., 1., 0.]],
+                ),
+            ] {
+                let mut part = part.transformed(&motion).unwrap();
+                // As recognition does: out of the part's own frame other checks miss a rounded wall.
+                if place.ends_with("30 degrees") || name.ends_with("decimals") {
+                    let frame = crate::frames::infer_part_frame(&part).unwrap();
+                    part = part.transformed(&frame.normalisation()).unwrap();
+                }
+                let mut read: Vec<_> = (recognise_slots(&part).iter())
+                    .map(|s| [s.width, s.length])
+                    .collect();
+                read.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                let near =
+                    |a: &[f64; 2], b: &[f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+                assert!(
+                    read.len() == slots.len() && read.iter().zip(slots).all(|(a, b)| near(a, b)),
+                    "{name}, {place}: {read:?}"
+                );
+            }
+        }
+    }
 }

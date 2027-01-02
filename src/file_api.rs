@@ -62,7 +62,7 @@ pub fn recognise_with_evidence_bytes_options(
     bytes: Vec<u8>,
     options: &RecognitionOptions,
 ) -> Result<String, String> {
-    recognise_with_evidence_snapshot("<bytes>", bytes, options)
+    recognise_with_evidence_warned("<bytes>", bytes, options).map(|(json, _)| json)
 }
 
 /// Read a STEP file once, including gzip inputs, before analysing both views.
@@ -81,7 +81,7 @@ pub fn recognise_with_evidence_file_options(
     options: &RecognitionOptions,
 ) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    recognise_with_evidence_snapshot(path, bytes, options)
+    recognise_with_evidence_warned(path, bytes, options).map(|(json, _)| json)
 }
 
 /// The STEP snapshot as a recognition part. Recognition and evidence read only the recognition
@@ -95,22 +95,41 @@ fn read_recognition_part(path: &str, bytes: Vec<u8>) -> Result<Part, String> {
         .into_recognition_part())
 }
 
-fn recognise_with_evidence_snapshot(
+/// [`recognise_with_evidence_bytes_options`] of the bytes read from *path*, with a warning where the
+/// part has geometry that did not resolve ([`serve::unread_geometry`]).
+pub fn recognise_with_evidence_warned(
     path: &str,
     bytes: Vec<u8>,
     options: &RecognitionOptions,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
+    let (json, warnings) = recognise_with_evidence_all_warned(path, bytes, options)?;
+    Ok((json, unread(warnings)))
+}
+
+fn unread(warnings: Vec<String>) -> Option<String> {
+    warnings.into_iter().find(|w| serve::is_unread_geometry(w))
+}
+
+/// [`recognise_with_evidence_warned`], with a warning too for each face that was split into its
+/// regions or could not be ([`serve::region_warnings`]).
+pub fn recognise_with_evidence_all_warned(
+    path: &str,
+    bytes: Vec<u8>,
+    options: &RecognitionOptions,
+) -> Result<(String, Vec<String>), String> {
     let digest = Sha256::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let part = read_recognition_part(path, bytes)?;
+    let mut warnings: Vec<String> = serve::unread_geometry(path, &part).into_iter().collect();
     let crate::correspondence::RecognitionWithEvidence {
         mut recognition,
         evidence,
         ..
     } = crate::correspondence::recognise_with_evidence_options(&part, options);
     recognition.source_sha256 = Some(digest);
+    warnings.extend(serve::told_of_regions(path, &recognition.face_notes));
     let document = crate::recognition::document(&recognition, part.faces.len());
     let (evidence, evidence_error) = match evidence {
         Ok(document) => (Some(document), None),
@@ -122,6 +141,7 @@ fn recognise_with_evidence_snapshot(
         "evidence": evidence,
         "evidence_error": evidence_error,
     }))
+    .map(|json| (json, warnings))
 }
 
 /// The evidence of a loaded part.
@@ -160,8 +180,34 @@ pub fn evidence_file_part(
     framed: bool,
     options: &RecognitionOptions,
 ) -> Result<String, String> {
-    evidence_with(&load_recognition_part(path, part)?, framed, options)
-        .map(|s| s.trim_end_matches('\n').to_owned())
+    evidence_file_warned(path, part, framed, options).map(|(json, _)| json)
+}
+
+/// [`evidence_file_part`], with a warning where the part has geometry that did not resolve
+/// ([`serve::unread_geometry`]).
+pub fn evidence_file_warned(
+    path: &str,
+    part: Option<usize>,
+    framed: bool,
+    options: &RecognitionOptions,
+) -> Result<(String, Option<String>), String> {
+    let (json, warnings) = evidence_file_all_warned(path, part, framed, options)?;
+    Ok((json, unread(warnings)))
+}
+
+/// [`evidence_file_warned`], with a warning too for each face that was split into its regions or
+/// could not be ([`serve::region_warnings`]).
+pub fn evidence_file_all_warned(
+    path: &str,
+    part: Option<usize>,
+    framed: bool,
+    options: &RecognitionOptions,
+) -> Result<(String, Vec<String>), String> {
+    let part = load_recognition_part(path, part)?;
+    let json = evidence_with(&part, framed, options)?;
+    let mut warnings: Vec<String> = serve::unread_geometry(path, &part).into_iter().collect();
+    warnings.extend(serve::region_warnings(path, &part));
+    Ok((json.trim_end_matches('\n').to_owned(), warnings))
 }
 
 /// [`serve::load_part_file`] as a recognition part: evidence reads only the recognition caches,
@@ -232,6 +278,15 @@ pub fn fingerprints_file_part(
     part: Option<usize>,
     options: &RecognitionOptions,
 ) -> Result<String, String> {
+    fingerprints_file_warned(path, part, options).map(|(json, _)| json)
+}
+
+/// [`fingerprints_file_part`], with the warnings of the recognition they come from.
+pub fn fingerprints_file_warned(
+    path: &str,
+    part: Option<usize>,
+    options: &RecognitionOptions,
+) -> Result<(String, Vec<String>), String> {
     if options.integration_budget.is_some()
         && !(serve::is_step(path) || crate::part_input::is_f3d(path))
     {
@@ -240,8 +295,11 @@ pub fn fingerprints_file_part(
              fingerprints read from JSON"
         ));
     }
-    let (output, _) = serve::recognise_file_part(path, part, options).map_err(|e| e.to_string())?;
-    serde_json::to_string_pretty(&output.recognition.fingerprints).map_err(|e| e.to_string())
+    let (output, warnings) =
+        serve::recognise_file_part(path, part, options).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&output.recognition.fingerprints)
+        .map(|json| (json, warnings))
+        .map_err(|e| e.to_string())
 }
 
 /// `quiddity parts`: the distinct parts of the STEP text *step* (index, name, face and edge

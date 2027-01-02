@@ -9,9 +9,11 @@ use std::collections::BTreeSet;
 use super::policy;
 use crate::kernel::brep::{Arc, Part};
 use crate::kernel::classify::Classifier;
-use crate::kernel::geom::{self, Bounds, COORD_FLOOR, Curve, SMOOTH_ARC_GAP, V3};
+use crate::kernel::geom::{self, Bounds, COORD_FLOOR, Curve, SMOOTH_ARC_GAP, Surface, V3};
 use crate::kernel::sampling::edge_interval;
-use crate::kernel::volume::{Prism, PrismEdge, Probe, common_volume};
+use crate::kernel::volume::{
+    Prism, PrismEdge, Probe, common_volume_despite_unread_faces as common_volume,
+};
 
 use super::planes::axis_aligned_axis;
 
@@ -19,6 +21,11 @@ use super::planes::axis_aligned_axis;
 pub type Region = BTreeSet<usize>;
 
 const LENGTH_REL: f64 = 1e-7;
+
+/// How far apart, in mm, the planes of a divided wall's faces may lie, and its rim off its box: a
+/// part turned out of the axes and written with few decimals has them off by rounding (#714). Far
+/// below any real step: faces of one wall share an edge, too.
+pub(crate) const WALL_SLACK: f64 = 2e-5;
 
 internal_entry! {
 /// Kernel-coordinate equality scaled to the largest of the relevant local lengths
@@ -39,6 +46,16 @@ internal_entry! {
 /// Connected same-principal-plane faces, without crossing a tangent blend (`_coplanar_region`):
 /// empty when the seed is not an axis-aligned plane.
 pub fn coplanar_region(part: &Part, seed: usize) -> Region {
+    region_within(part, seed, 0.0)
+}
+}
+
+/// [`coplanar_region`] of a wall, whose faces may each have their own rounded plane.
+pub(crate) fn wall_region(part: &Part, seed: usize) -> Region {
+    region_within(part, seed, WALL_SLACK)
+}
+
+fn region_within(part: &Part, seed: usize, slack: f64) -> Region {
     let Some((axis, coord)) = axis_aligned_axis(part, seed) else {
         return Region::new();
     };
@@ -56,7 +73,9 @@ pub fn coplanar_region(part: &Part, seed: usize) -> Region {
             };
             let mut scales = vec![seed_scale];
             scales.extend(extents_across(&part.face_bounds(neighbour), axis));
-            if other_axis == axis && (other_coord - coord).abs() <= length_tolerance(&scales) {
+            if other_axis == axis
+                && (other_coord - coord).abs() <= length_tolerance(&scales).max(slack)
+            {
                 found.insert(neighbour);
                 pending.push(neighbour);
             }
@@ -64,6 +83,126 @@ pub fn coplanar_region(part: &Part, seed: usize) -> Region {
     }
     found
 }
+
+/// The *usable* faces that are one flat wall with *seed*, at any slope, in face order (#714): each
+/// shares an edge with another of them and they all lie in the plane of one of them within
+/// [`WALL_SLACK`]. Whichever of them is the seed, the wall is the same; where no plane holds them all,
+/// each is a wall by itself.
+pub(crate) fn flat_wall(part: &Part, seed: usize, usable: impl Fn(usize) -> bool) -> Vec<usize> {
+    let in_plane_of = |plane: usize, face: usize| {
+        let (Surface::Plane { frame }, Some(facing)) = (
+            &part.faces[plane].surface,
+            super::graph::normal(part, plane),
+        ) else {
+            return false;
+        };
+        let corners = super::graph::face_vertices(part, face);
+        super::graph::is_planar(part, face)
+            && !corners.is_empty()
+            && (corners.iter())
+                .all(|&p| geom::dot(geom::sub(p, frame.origin), facing).abs() <= WALL_SLACK)
+    };
+    let mut wall = Region::from([seed]);
+    let mut pending = vec![seed];
+    while let Some(face) = pending.pop() {
+        for next in part.neighbours(face) {
+            if !wall.contains(&next)
+                && usable(next)
+                && part.arc(face, next) == Some(Arc::Smooth)
+                && (in_plane_of(face, next) || in_plane_of(next, face))
+            {
+                wall.insert(next);
+                pending.push(next);
+            }
+        }
+    }
+    let flat = |&plane: &usize| wall.iter().all(|&face| in_plane_of(plane, face));
+    if wall.len() > 1 && !wall.iter().any(flat) {
+        return vec![seed];
+    }
+    wall.into_iter().collect()
+}
+
+/// Whether the faces of a [`flat_wall`] that runs along one of the axes fill a plain rectangle
+/// together, but for [`WALL_SLACK`] all along its rim.
+pub(crate) fn is_rectangle(part: &Part, wall: &[usize]) -> bool {
+    let Some(facing) = super::graph::normal(part, wall[0]) else {
+        return false;
+    };
+    let Some(along) = (0..3).min_by(|&a, &b| facing[a].abs().total_cmp(&facing[b].abs())) else {
+        return false;
+    };
+    let bounds = region_bounds(part, &wall.iter().copied().collect());
+    let extent = |k: usize| bounds.max[k] - bounds.min[k];
+    let (length, up) = (
+        extent(along),
+        extent((along + 1) % 3).hypot(extent((along + 2) % 3)),
+    );
+    let areas = wall.iter().map(|&f| part.face_mass(f).map(|m| m[0]));
+    areas
+        .sum::<Option<f64>>()
+        .is_some_and(|area| (area - length * up).abs() <= WALL_SLACK * 2.0 * (length + up))
+}
+
+/// The coplanar region of a wall that is divided into several faces but is one plain rectangle, and
+/// its box: the faces' areas add up to the box's, however they are divided (#714), but for
+/// [`WALL_SLACK`] all along its rim.
+pub(crate) fn divided_rectangle(part: &Part, seed: usize) -> Option<(Region, Bounds)> {
+    let region = wall_region(part, seed);
+    if region.len() < 2 {
+        return None;
+    }
+    let (axis, _) = axis_aligned_axis(part, seed)?;
+    let mut bounds = part.face_bounds(seed);
+    let mut area = 0.0;
+    for &face in &region {
+        let b = part.face_bounds(face);
+        for i in 0..3 {
+            bounds.min[i] = bounds.min[i].min(b.min[i]);
+            bounds.max[i] = bounds.max[i].max(b.max[i]);
+        }
+        area += part.face_mass(face)?[0];
+    }
+    // The pieces' planes can lie apart by rounding: the wall is where the one furthest out is.
+    if super::graph::normal(part, seed)?[axis] > 0.0 {
+        bounds.min[axis] = bounds.max[axis];
+    } else {
+        bounds.max[axis] = bounds.min[axis];
+    }
+    let whole: f64 = extents_across(&bounds, axis).product();
+    let rim: f64 = 2.0 * extents_across(&bounds, axis).sum::<f64>();
+    ((area - whole).abs() <= WALL_SLACK * rim).then_some((region, bounds))
+}
+
+/// A flat wall's strip beside a round cut that runs along it: where its plane is, and the strip's
+/// extent in that plane across the cut and along it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Strip {
+    pub plane: f64,
+    pub across: (f64, f64),
+    pub along: (f64, f64),
+}
+
+/// The gap between two strips of one wall that a round cut into it parts (#714): both in one plane,
+/// equally long along the cut, and each ending on the cut's cylinder, given as its axis's place
+/// (height over the strips' datum, place across) and radius.
+pub(crate) fn cut_gap(a: &Strip, b: &Strip, axis: [f64; 2], radius: f64) -> Option<(f64, f64)> {
+    let same = |p: f64, q: f64| (p - q).abs() <= WALL_SLACK;
+    let gap = (a.across.1.min(b.across.1), a.across.0.max(b.across.0));
+    let on_cut = |end: f64| same((axis[0] - a.plane).hypot(axis[1] - end), radius);
+    (same(a.plane, b.plane)
+        && same(a.along.0, b.along.0)
+        && same(a.along.1, b.along.1)
+        && gap.1 - gap.0 > COORD_FLOOR
+        && on_cut(gap.0)
+        && on_cut(gap.1))
+    .then_some(gap)
+}
+
+/// Whether a wall covers *gap* between *strips* over their whole length.
+pub(crate) fn covers_gap(wall: &Strip, strips: &Strip, gap: (f64, f64)) -> bool {
+    let over = |w: (f64, f64), s: (f64, f64)| w.0 <= s.0 + WALL_SLACK && w.1 >= s.1 - WALL_SLACK;
+    over(wall.across, gap) && over(wall.along, strips.along)
 }
 
 internal_entry! {
@@ -373,6 +512,47 @@ pub fn principal_rectangle(part: &Part, nodes: &Region, normal_axis: usize) -> b
             .iter()
             .all(|a| run_axes.iter().filter(|&&r| r == *a).count() == 2)
 }
+}
+
+/// Whether a planar region is a principal rectangle but for what the round *cuts* take out of its
+/// sides (#714): every other edge, and both ends of each cut's, lie on one side of its box.
+pub(crate) fn rectangle_but_for(
+    part: &Part,
+    nodes: &Region,
+    normal_axis: usize,
+    cuts: &Region,
+) -> bool {
+    let Some(wire) = region_boundary(part, nodes, true) else {
+        return false;
+    };
+    let bounds = region_bounds(part, nodes);
+    let of_cut = |w: &WireEdge| part.edge_faces()[w.edge].iter().any(|f| cuts.contains(f));
+    let on_side = |a: V3, b: V3| {
+        (0..3).filter(|&k| k != normal_axis).any(|k| {
+            [bounds.min[k], bounds.max[k]]
+                .iter()
+                .any(|&side| (a[k] - side).abs() <= WALL_SLACK && (b[k] - side).abs() <= WALL_SLACK)
+        })
+    };
+    // From an edge that is no cut's, so that each cut's edges follow one another.
+    let Some(first) = wire.iter().position(|w| !of_cut(w)) else {
+        return false;
+    };
+    let mut from = None;
+    for w in wire.iter().cycle().skip(first).take(wire.len() + 1) {
+        let (a, b) = w.ends(part);
+        if of_cut(w) {
+            from.get_or_insert(a);
+            continue;
+        }
+        if from.take().is_some_and(|start| !on_side(start, a))
+            || !on_side(a, b)
+            || run_kind(part, w.edge) != Some(RunKind::Line)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 internal_entry! {

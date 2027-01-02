@@ -106,7 +106,7 @@ fn project(
             for (letter, positions) in [(r.axis, &r.positions), (r.other_axis, &r.other_positions)]
             {
                 if let Some(k) = ['x', 'y'].iter().position(|&a| a == letter) {
-                    out.extend(positions.iter().map(|p| (k, **p, faces.clone())));
+                    out.extend(positions.iter().map(|p| (k, *p.raw(), faces.clone())));
                 }
             }
         }
@@ -196,7 +196,7 @@ fn deferred(family: &str, faces: &[usize]) -> Deferred {
     faces.sort_unstable();
     faces.dedup();
     Deferred {
-        id: format!("deferred:{}", super::recognition::face_id(family, &faces)),
+        id: format!("deferred:{}", crate::regions::face_id(family, &faces)),
         faces,
         family: family.into(),
         reason: None,
@@ -239,12 +239,25 @@ pub(super) fn recognise(
             d.faces = r.evidence().constituent_faces().to_vec();
         }
     }
+    // A square notch has no dimensions of its own yet. Until it has, its floor and walls keep theirs
+    // in the step ladder, under the names they had before it was a feature (#970).
+    let notches: BTreeSet<Vec<usize>> = found
+        .edge_open_prismatic_recesses
+        .iter()
+        .zip(&found.defining["edge_open_prismatic_recesses"])
+        .filter(|(r, _)| r.section.square)
+        .filter_map(|(_, faces)| {
+            let id = crate::regions::face_id("edge_open_prismatic_recesses", faces);
+            constituents.get(&id).cloned()
+        })
+        .collect();
     let mut owned: BTreeSet<_> = deferreds
         .iter()
+        .filter(|d| !notches.contains(&d.faces))
         .flat_map(|d| d.faces.iter().copied())
         .chain(["holes", "countersinks"].into_iter().flat_map(|family| {
             found.defining[family].iter().flat_map(|faces| {
-                let id = super::recognition::face_id(family, faces);
+                let id = crate::regions::face_id(family, faces);
                 faces
                     .iter()
                     .copied()
@@ -292,7 +305,7 @@ pub(super) fn recognise(
                 hole_planes.entry(f).or_default().push((
                     axis,
                     h.location[axis] - h.axis[axis] * super::depth::opening_cone(h),
-                    super::recognition::face_id("hole", faces),
+                    crate::regions::face_id("hole", faces),
                 ));
             }
         }
@@ -563,7 +576,7 @@ pub(super) fn recognise(
     for s in &mut heights {
         s.faces.sort_unstable();
         s.faces.dedup();
-        s.feature = super::recognition::face_id("step", &s.faces);
+        s.feature = crate::regions::face_id("step", &s.faces);
     }
     let sites = own_sites(&lowered, lo, hi);
     let mut shoulders: Vec<Plane> = vec![];
@@ -597,22 +610,31 @@ pub(super) fn recognise(
     for p in &mut shoulders {
         p.support.faces.sort_unstable();
         p.support.faces.dedup();
-        p.support.plane = planes.iter().any(|s| {
-            s.axis == p.axis
-                && (s.support.at[s.axis] - p.support.at[p.axis]).abs() < 1e-4
-                && s.support.faces.iter().any(|f| p.support.faces.contains(f))
-        });
+        let plane = planes
+            .iter()
+            .filter(|s| {
+                s.axis == p.axis
+                    && (s.support.at[s.axis] - p.support.at[p.axis]).abs() < 1e-4
+                    && s.support.faces.iter().any(|f| p.support.faces.contains(f))
+            })
+            .min_by(|a, b| {
+                let d = |s: &Plane| (s.support.at[s.axis] - p.support.at[p.axis]).abs();
+                d(a).total_cmp(&d(b))
+                    .then(a.support.feature.cmp(&b.support.feature))
+            });
+        p.support.plane = plane.is_some();
+        if let Some(plane) = plane {
+            p.support.at[p.axis] = plane.support.at[p.axis];
+        }
         p.support.feature = format!(
             "{}:axis:{}:station:{}",
-            super::recognition::face_id("shoulder", &p.support.faces),
+            crate::regions::face_id("shoulder", &p.support.faces),
             p.axis,
             station(p.support.at[p.axis])
         );
         // A bounded shoulder station on no plane (a ramp's end) is where its riser meets the
         // faces it bounds: add the neighbouring faces that end exactly at that station, so each
         // station has its own physical faces to anchor (CTC-04's ramp 393 at x 60 and 130).
-        // The riser evidence publishes its positions to 0.001 mm; the station becomes the exact
-        // bound those faces end at.
         if !p.support.plane {
             let at = p.support.at[p.axis];
             let meeting: Vec<(usize, f64)> = p
@@ -921,7 +943,7 @@ pub(super) fn turned_envelope(part: &crate::Part, input: &mut Input) {
         if !covered {
             input.sizes.push(FeatureSize::new(
                 Support {
-                    feature: super::recognition::face_id("envelope", &faces),
+                    feature: crate::regions::face_id("envelope", &faces),
                     body: faces.first().and_then(|&f| part.faces[f].solid),
                     faces,
                     at,
@@ -970,7 +992,7 @@ pub(super) fn outline_diameters(input: &mut Input) {
         }
         let t = a.tangent.clone().unwrap();
         let mut support = Support::new(
-            super::recognition::face_id("envelope", &a.faces),
+            crate::regions::face_id("envelope", &a.faces),
             a.faces.clone(),
             t.axis_point,
             false,

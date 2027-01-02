@@ -36,7 +36,9 @@ use super::wire_seed::{inner_wires, wire_seed};
 use crate::kernel::brep::{Arc, Part};
 use crate::kernel::geom::Curve;
 use crate::kernel::py;
-use crate::kernel::volume::{Prism, PrismEdge, Probe, common_volume, probe_volume};
+use crate::kernel::volume::{
+    Prism, PrismEdge, Probe, common_volume_despite_unread_faces as common_volume, probe_volume,
+};
 
 const AXES: [&str; 3] = ["x", "y", "z"];
 
@@ -46,7 +48,8 @@ const END_PROBE: f64 = 2e-5;
 const MATERIAL_VOL_FRAC: f64 = 1e-9;
 
 /// A floored recess of constant planar cross-section, open at one end (`PrismaticPocket`).
-/// `axis` is the direction the walls run, `sides` the number of walls, `depth` from the open end
+/// `axis` is the direction the walls run, `sides` the number of walls (one for a flat wall,
+/// however it is divided), `depth` from the open end
 /// to the floor, `open_sign` +1 when the opening is at the high end of `axis`, `at` the void's
 /// centre, and `section` its corners in the two other axes, walked canonically.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -106,7 +109,12 @@ fn others(axis: usize) -> [usize; 2] {
 
 /// The section swept along *axis* over `low..high`, drawn in by `SPAN_EPS` at each end
 /// (`_section_prism`); `None` for a run of at most twice that.
-fn section_prism(section: &[V2], axis: usize, low: f64, high: f64) -> Option<Probe<'static>> {
+pub(super) fn section_prism(
+    section: &[V2],
+    axis: usize,
+    low: f64,
+    high: f64,
+) -> Option<Probe<'static>> {
     if high - low <= 2.0 * SPAN_EPS {
         return None; // "pocket probe prism is too short"
     }
@@ -501,14 +509,23 @@ fn one_ended_regions(
     recovered
 }
 
-fn record(
-    axis: usize,
-    sides: usize,
-    low: f64,
-    high: f64,
-    open_sign: i32,
-    section: &[V2],
-) -> PrismaticPocket {
+/// The sine up to which two pieces of one side count as straight on.
+const STRAIGHT: f64 = 1e-6;
+
+/// The corners of a section where its outline turns: one between two pieces of a flat wall that
+/// is divided along the run isn't (#714).
+fn turns(section: &[V2]) -> Vec<V2> {
+    let n = section.len();
+    let turns = |&i: &usize| {
+        let (a, b, c) = (section[(i + n - 1) % n], section[i], section[(i + 1) % n]);
+        let (d, e) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        (d[0] * e[1] - d[1] * e[0]).abs() > STRAIGHT * d[0].hypot(d[1]) * e[0].hypot(e[1])
+    };
+    (0..n).filter(turns).map(|i| section[i]).collect()
+}
+
+fn record(axis: usize, low: f64, high: f64, open_sign: i32, section: &[V2]) -> PrismaticPocket {
+    let section = &turns(section)[..];
     let [a0, a1] = others(axis);
     let middle = centroid(section);
     let mut at = [0.0; 3];
@@ -517,7 +534,7 @@ fn record(
     at[a1] = middle[1];
     PrismaticPocket {
         axis: AXES[axis].into(),
-        sides,
+        sides: section.len(),
         depth: py::round_to(high - low, 3),
         open_sign,
         at: Placed::new(at, Grid::Decimals(3)),
@@ -577,6 +594,20 @@ pub(crate) fn analyse(ctx: &Context<'_>) -> super::discovery::Analysis<Prismatic
         if low_capped == high_capped {
             continue; // neither: a passage; both: an enclosed cavity, which no tool reaches
         }
+        // Half a wall divided across the run: only the other half goes on from it, and there is no
+        // floor.
+        let goes_on: BTreeSet<usize> = (nodes.iter())
+            .filter_map(|&n| super::regions::divided_rectangle(ctx.part, n))
+            .flat_map(|(wall, _)| wall)
+            .collect();
+        if cap_nodes
+            .0
+            .iter()
+            .chain(&cap_nodes.1)
+            .all(|c| goes_on.contains(c))
+        {
+            continue;
+        }
         // The floor caps one end, so the opening is the other.
         let open_sign = if low_capped { 1 } else { -1 };
         let constituent: BTreeSet<usize> = nodes
@@ -585,7 +616,7 @@ pub(crate) fn analyse(ctx: &Context<'_>) -> super::discovery::Analysis<Prismatic
             .chain(&cap_nodes.1)
             .copied()
             .collect();
-        let pocket = record(*axis, nodes.len(), *low, *high, open_sign, section);
+        let pocket = record(*axis, *low, *high, open_sign, section);
         existing.push(nodes.iter().copied().collect());
         found.push(occurrence(pocket, nodes, &constituent));
     }
@@ -598,14 +629,7 @@ pub(crate) fn analyse(ctx: &Context<'_>) -> super::discovery::Analysis<Prismatic
             continue;
         }
         existing.push(walls);
-        let pocket = record(
-            r.axis,
-            r.walls.len(),
-            r.low,
-            r.high,
-            r.open_sign,
-            &r.section,
-        );
+        let pocket = record(r.axis, r.low, r.high, r.open_sign, &r.section);
         found.push(occurrence(pocket, &r.walls, &r.constituent));
     }
     found.sort_by(|a, b| a.record.order(&b.record));
@@ -705,5 +729,35 @@ mod tests {
         assert!((lo - (5.0 + SPAN_EPS)).abs() < 1e-12 && (hi - 5.001).abs() < 1e-12);
         let (lo, hi) = bounds(-1.0);
         assert!((lo - 4.999).abs() < 1e-12 && (hi - (5.0 - SPAN_EPS)).abs() < 1e-12);
+    }
+
+    /// #977: a rim's outside walls close a ring, and a point inside it can lie in the opening.
+    #[test]
+    fn the_outside_of_a_rim_is_no_pocket() {
+        for (name, pockets, prismatic, slots, passages) in [
+            ("pocket", 1, 0, 0, 0),
+            ("opening", 0, 0, 1, 0),
+            ("bore", 0, 0, 0, 0),
+            ("tube", 0, 0, 0, 1),
+            ("island", 2, 1, 0, 0),
+            ("inside_out", 0, 1, 0, 0),
+            ("pane", 0, 1, 1, 0),
+        ] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("tests/fixtures/raised_rims/{name}.step.gz"));
+            let part = crate::read_step_file(&path).unwrap();
+            let found = crate::features::inventory(&part).unwrap().accepted();
+            let read = (
+                found.pockets.len(),
+                found.prismatic_pockets.len(),
+                found.slots.len(),
+                found.section_passages.len(),
+            );
+            assert_eq!(read, (pockets, prismatic, slots, passages), "{name}");
+            // The pocket stays, 6 mm deep, and not the rim.
+            if name == "inside_out" {
+                assert_eq!(found.prismatic_pockets[0].depth, 6.0);
+            }
+        }
     }
 }

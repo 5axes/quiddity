@@ -19,7 +19,7 @@ use crate::kernel::classify::Classifier;
 use crate::kernel::geom::{Bounds, V3};
 use crate::kernel::rays::RayCaster;
 use crate::kernel::sweep::extrude_face;
-use crate::kernel::volume::{Probe, common_volume, probe_volume};
+use crate::kernel::volume::{Probe, common_volume_despite_unread_faces as common_volume, probe_volume};
 
 /// A closed inward-facing boundary component of a solid, independent of air sampling.
 pub(super) struct SealedVoidShell {
@@ -69,6 +69,8 @@ pub struct Context<'a> {
     native_section_recesses: [OnceLock<Result<Vec<SectionRecess>, SectionRecessError>>; 2],
     /// `prism_is_empty` answers by (solid, span bits, inset bits): slots and pockets ask alike.
     pub(super) empty_prisms: Mutex<HashMap<super::volume_probe::PrismKey, bool>>,
+    /// Recess readings that are only slices of a cut pocket, each with that pocket's walls (#714).
+    pub(super) cut_slices: Mutex<Vec<(BTreeSet<usize>, BTreeSet<usize>)>>,
     /// `material_at_most` answers by (owner, limit bits, probe): section passages ask alike.
     pub(super) material_limits: Mutex<HashMap<super::entry_treatments::MaterialKey, bool>>,
 }
@@ -102,6 +104,7 @@ internal_entry! {
             section_passages: OnceLock::new(),
             native_section_recesses: std::array::from_fn(|_| OnceLock::new()),
             empty_prisms: Mutex::default(),
+            cut_slices: Mutex::default(),
             material_limits: Mutex::default(),
         }
     }

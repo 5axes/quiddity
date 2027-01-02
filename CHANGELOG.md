@@ -4,6 +4,196 @@ All notable changes to quiddity-rust and haecceity. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Alpha 1's gates and their evidence are
 in [docs/alpha1.md](docs/alpha1.md).
 
+## Unreleased
+
+- **haecceity: numbers of absurd size in a STEP file no longer stop the program.** With a coordinate such as `1.E200` in a spline edge, `Part::bounds`, `face_bounds` and recognition panicked, and the whole program with them, the `quiddity` command too. Other such files gave a box out to 1e308 mm, without a warning.
+  - **Now:** a coordinate, radius, other length of a conic or offset beyond 1e30 mm can't be used (the observable universe is 9e29 mm across). It is counted in mm, so 1E30 is beyond it in a file in inches or metres. Nor can a spline weight above 1e30 or below 1e-30.
+  - **What you get:** the edge or face with such a number is unresolved, as with other geometry that can't be read: `unresolved_edges()` and `unresolved_faces()` list it, `quiddity FILE` prints a warning, and the rest of the part keeps its box. Where nothing can stand in, at a vertex or on a closed edge, the file is refused with an error that names the edge (for a ball's own vertex, the face).
+  - A number such as `1.E400`, which no program can hold, is refused with its line and column, as before.
+  - `Part::transformed` and the placed readers refuse a move by more than 1e30 mm.
+  - **A line trimmed out to such a number is read as the line itself,** as a whole edge or as the line a surface is swept from. Some systems write a `TRIMMED_CURVE` from 0 to 1E30 or 2E100 for a line without an end; the edge's vertices and the face's edges say where it ends. This starts at 5e29 mm. Where such a trim ran to both sides or lay under a surface, the part often had no mass before, or a face without a mesh; now it is read as with a plain line.
+  - Nothing else changes for files without such numbers.
+  - **Not covered:** wrong numbers of a size that can be calculated with, such as 1e15 mm, are taken as they stand. Such a file can take minutes. And a composite curve with such a far trimmed line in it is unresolved now, with a warning; some of these were read before.
+
+- **A recess whose wall a round hole cuts is read as one without the hole (For #714).** The hole leaves two strips of the wall, and each was read as a wall of its own. So there were slices instead of the recess, two channels for one slot for example, or nothing at all.
+  - **Now:** the strips count as one wall if the hole is all that parts them: both end on the same round cut, the wall opposite covers the gap and the hole doesn't reach it, and nothing stands in between. If one of a wall's gaps can't be closed so, none is. Two pockets with material left between them stay two, and so do two keyways of one bore.
+  - **Which recesses:** slots, pockets, channels, blind slots open at one edge (if they run in from it further than they are deep), four-walled and other rings of walls, and openings right through the part (`section_passages`). The floor may have a round. A counterbored or countersunk hole counts as one hole. It also holds for several holes in a wall, holes in both walls at different places, a hole drawn as two half cylinders, and a round bulge that isn't a through-hole.
+  - **What is given is whole:** such a recess is as long as both of its walls and open where it says so, and a ring of walls has whole walls and reaches a flat floor. A pocket with a chamfer along its floor is a ring that ends at the chamfer, so with a hole in its wall it isn't read.
+  - **If the hole takes most of the floor,** the pocket is still a pocket where some of the floor is left beside the hole.
+  - **What moves:** `faces` lists all strips of a wall, and later numbers in `pockets`, `slots`, `channels` and `section_recesses` move where records go or come. In our 947 test files three parts change: two lose false pockets, and one of them gets the right channel instead; in the third a slot names its side walls too, and its `deferred:slots:` name in the plan with them. No planned dimension changes.
+  - **A reason code was added:** `recess.pocket_superseded_by_cut_pocket` (`ReasonCode::PocketSupersededByCutPocket`), last in `ReasonCode::ALL`. It says that a slice beside a cut gave way to the whole pocket.
+  - **Without a hole, too:** a pocket a few mm long whose walls are drawn in several pieces could be given as a ring of walls only (`prismatic_pockets`), because its ends were compared after rounding to 0.01 mm. It is in `pockets` now, like the same pocket with undivided walls.
+  - **Not covered:** cuts with flat sides, cuts that are only conical, holes across the wall, two holes that overlap, and a hole that reaches the recess's corner, such as a corner relief, or cuts two opposite walls at one place; a corner notch whose wall the hole cuts; a pocket with a chamfered floor; and a pocket with a round floor whose hole also takes from the round of a second wall near a corner. Those two aren't read. Nor is a blind slot that is deeper than it runs in from the edge: a wrong corner pocket can stay there, as before. Parts turned out of the axes in a file with 7 decimals or fewer are often not read.
+
+- **The name of a step's wall no longer depends on the last digits of a size (For #714).** In the dimension plan the place of a wall is matched to its plane. The place was rounded to 0.001 mm first, and if that moved it by more than 0.0001 mm the plane was missed. The wall then took in the faces beside it, as the end of a ramp does. So the same wall could be named by one face in one revision and by three in the next.
+  - **What you must do:** if you name step walls by the faces in the plan's input (`steps.shoulders`, `support.faces`), such names can change once. Of our 947 test files five have one that does, of the 882 fixtures one. Against 0.7.7 it is the same six. No dimension and no requirement's id changes there. Other parts can have more of them: of plain walls in made-up parts about three in four were affected. In rare cases a wall that was measured twice, once by its rounded place, is measured once.
+  - **Still wrong, as before:** the name of a step that runs right through the part still depends on its size. At most sizes its height is `step:8`, for example, and where the size is round `plane:8`.
+
+## 0.7.8-rc.1 (2027-01-01)
+
+**A release candidate, for users of 0.7.7 to try.** More notches, steps and touching parts are read right, and several wrong answers are gone that came without a warning. What is still wrong is listed below; the worst of it is not new.
+
+- **What you must do.** Nothing for most. Manifests written by 0.7.7 must be made again, as after every release. Make saved results again for parts where one flat STEP face holds several separate areas, or where a step's wall is divided into faces.
+- **If a Python program of yours turns warnings into errors:** it now also stops at a part where one flat face holds several separate areas, or where a flat face's outlines cross or touch.
+- **What you gain.**
+  - A part where one flat STEP face holds several separate areas is read as if they were separate faces. Before, one such face could cost it all its features.
+  - Short square notches cut in from an edge are found, and steps and ramps whose wall is divided into faces. Such a ramp has its two dimensions again.
+  - Depths of holes and counterbores are given unrounded too, in the new key `exact_depth`.
+  - Balls without a full seam, such as a bead with a bore or a ball with a flat, are read on the right side: points, shared volumes, boxes and drawings. Points beside the tip of a cone or the pole of a ball are, too.
+  - More pairs of solids that only touch get their shared volume of 0, such as a nut on a rod, and more with round walls that dip into flat ones get a volume.
+  - `Part::bounds` no longer stops the program on threads with very short spline edges.
+  - New in Rust, only on request: features from a triangle mesh.
+- **What reads differently.**
+  - **Two openings in line with a floor or skin between them** are two slots now, where the floor is thicker than 0.001 mm. Up to 1% of material used to count as nothing, so there can be two short slots for one long one.
+  - **A short notch** is in `edge_open_prismatic_recesses` and `section_recesses`, and some of the `step_levels` it gave before are gone.
+  - **Sizes from a mesh are estimates:** status `estimated_from_mesh`, never `verified`.
+  - Later numbers of `risers`, and the names in the dimension plan that list a wall's faces, can move for a part with a divided wall.
+- **What is still wrong, without a warning.** All of it is so in 0.7.7 too.
+  - **Thin closed outlines:** if a file writes the edge of a thin blade or foil as one closed spline and cuts it into several edges, a volume can come out up to three times too large, with the solid called valid. It begins where the two sides are nearer together than about 1/300 of the outline's length, at a sharp end already at 1/30. No edge in our 6,322 readable test files is affected (For #858).
+  - **Turned parts that come to a point on their axis,** written as splines, such as rounded tips and lenses: points inside can read as outside, and boxes and distances can be wrong (#983, #956).
+  - **A pocket or slot with a hole that cuts into its wall** can be missing, or be given as two thin false ones (#714). So can one whose corner a hole takes away.
+  - **Spline faces that close on themselves:** a hole in one can count as material, and a piece of a ring can get an area several times too large (#858).
+  - **Meshes:** about 1 part in 40 gets a small hole in its mesh, even with every face meshed. Ask `mesh::open_edges` over the whole part.
+  - **A hole that just touches a wall:** if the file writes the flat faces beside it as one face, the part can have no features. Here a warning names the face, but its reason is wrong (#986).
+- **What is still missing.** Many solids that touch at rounded edges or at cones, balls and tori still get no shared volume. No answer means not known, never zero.
+- **Compared with 0.7.7** on 7,216 test files: 85 read differently, all made-up parts and each for a reason listed below. Nothing 0.7.7 had right was lost there, apart from the `step_levels` of short notches named above.
+- **Time.** As 0.7.7 on five large parts: reading, recognition, face measurements, datums and plan together take between 0.1% fewer and 0.3% more instructions. A small part can take longer: a stepped shaft takes 8.6 billion instead of 5.0, about 0.4 seconds more, because a volume that can't be measured is tried a second way.
+
+- **One flat STEP face that bounds separate regions is recognised as those regions (For #986).** STEP asks that a face be connected, but some systems write faces that share a plane as one, such as the rim of an open box and the rim of a post standing in it. One such face made the whole solid count as faulty: features were lost, or found but `unproved`, also far away from it.
+  - **Now:** recognition, evidence, fingerprints and the dimension plan work on a copy of the part in which each region is a face of its own. An open box with a drilled post gets its hole, pocket and step levels, as it does when the two rims are two faces.
+  - **Face numbers are the file's.** Every region is given under the number of the one face it is in, each number once in a list. So two features can name the same face, and in `face_accounting` a face counts as claimed if one of its regions is. A warning names each face that was split.
+  - **PMI on such a face counts for none of its holes.** The file doesn't say which region a datum or dimension means, so a blind hole whose floor is one of the regions isn't taken as located by it.
+  - **Datum candidates:** such a face is a `recess` only if all of its regions are, and it has the area of its regions together. With the regions side by side it was left out before.
+  - **Comparing revisions:** features are matched by region. The fingerprints of such a part have one key more, `regions`, so that saved ones give the same answer as the STEP file; all other files have none. Quiddity 0.7.7 reads such a file and ignores the key. Two flat features in one face can have the same `FeatureFingerprint::face_key()`.
+  - **Warnings:** the command line tells of each split face, also in `quiddity evidence`. In Python `recognise`, `recognise_with_evidence`, `evidence`, `fingerprints` and `correspond` raise a `UserWarning` for it, and for each face that couldn't be split. A program that turns warnings into errors stops there.
+  - **When the loops leave it open,** the face stays whole and a warning names it: a loop doesn't close, crosses itself, runs the wrong way for its region, or comes within 0.000001 mm of another. This warning is new also for a face with just one region whose hole touches or crosses its rim.
+  - **Counts can be smaller than for separate faces.** Where two regions of one face would give the same entry twice, such as in a thin wall's `rim_regions`, it is given once. Pairs in `face_pairs` are the same if their faces are and their thicknesses agree as recognition compares wall thicknesses (0.03%); the least of them is given.
+  - **If you saved results for such a part,** make them again: it can have more features and dimensions, and records that are now `verified`.
+  - The part as read, its measurements, `write_step` and PMI are unchanged. So `solid_is_geometrically_valid` still says no for such a part.
+  - **Not covered:** curved faces; and separate regions bounded by curves other than lines and circles that lie within 0.0004 mm of each other, which stay whole. The Rust functions `risers_with_faces` and `recognise_risers` read the part as it is and don't split.
+
+- **A step or ramp whose wall is divided into faces is one riser (For #714).** Some CAD systems write one flat wall as several faces. Divided side by side, a step's wall gave no riser at all; divided one above the other, one for each piece.
+  - **Dimension plan:** a ramp divided one above the other lost both of its dimensions along its run without a warning, and one divided side by side got one to the dividing line. Now it is planned like an undivided one.
+  - **Now:** faces in one plane that share an edge are read together, from the box around them. If their outline is no rectangle and one of them is a riser by itself, they are still read one by one, such as where a pocket's wall goes on in the step's wall.
+  - **What moves:** `risers/N` and the `shoulder:` names in the plan, which list the faces. If you saved results of a part with a divided wall, its riser will correspond as `adapted`, or as new where it wasn't read before. In our 947 test files only one, made for divided walls, changes: 12 risers become 8.
+  - **Not covered:** a wall that a hole or groove cuts into strips that don't touch; and parts that stand askew in a file with 5 decimals or fewer. There the faces of a wall no longer lie in one plane closely enough, and with 6 decimals that can happen too. They are read as before.
+
+- **A step's position in the dimension plan is exact (For #714).** It was rounded to 0.001 mm where a step is located by its wall, so a planned dimension could be off by up to 0.0001 mm. Three of the 13,633 in our 947 test files move.
+
+- **A square notch cut in from an edge is found also if it is shorter than wide (For #970).** Cut down from a face and open to one side, along the part's main directions, it was a slot only if it was at least as long as it is wide, one way or the other. A shorter one mostly gave step levels and no cut, so a drawing couldn't size or place it.
+  - **Also found now:** such a notch of any length that opens in a face lying further in than the part's outermost one, such as in the floor of a step. The blind slot rule only takes one in the outermost face.
+  - **What you get:** one record in `edge_open_prismatic_recesses`, and one in `section_recesses`. Such a notch is open on two sides. Where it can be read from both it is given with the smaller depth. Where the two depths are within 0.005 mm of each other, it is given as open in the larger face. A notch that was a `rectangular_blind_slots` or `pockets` record before still is, and nothing is added.
+  - **Dimension plan:** the same dimensions as before, under the same names. The notch's own depth, width and length aren't planned yet; it is listed as deferred, as slots are.
+  - **Step levels:** one or more of the notch's `step_levels` are no longer published. Its floor stays one. So does a wall that lies across the part's own main direction, because levels along that direction always stay. In a 60 x 40 x 20 block with the notch in its long side, both side walls stay and the back wall goes.
+  - **Not covered:** a notch with a hole, a chamfer or a rounding on its floor, walls or edges; one that lies askew to the part; one whose shallower open side leans, even a little, such as in a sloped top or a drafted side; leaning grooves; and a notch through a ring's wall (#1002). In a file with few decimals a notch can still be missed.
+
+- **Hole patterns and sets of equal holes no longer depend on which hole comes first in the file (For #858).** Two cases, both only where values lie at the edge of a tolerance: rows of holes whose openings lie some 0.0001 mm apart were one pattern or two, and holes whose diameters differ by some 0.00001 mm were one set or fell apart. Now rows are one pattern if they fit the tolerance for the pattern's whole size, and holes linked by matches are one set.
+  - In our 926 readable test files the order made no difference, so nothing changes there.
+  - **Not covered:** a row whose gaps differ by up to about 2% can still get another pitch when it is read from its other end.
+
+- **haecceity: two measurements went wrong where coordinates are very large (For #858).** Both took an area from products of coordinates about a point far away, which leave nothing, or a wrong rest, of a small area.
+  - **`common_volume` with a prism:** far from the origin the volume of a prism wholly inside a solid came out too large, too small or 0, without a warning. A 1 mm prism gave 0 at 100 km, one of 0.008 mm at 1 km. `Prism::area` and `probe_volume` gave 0 too, and `fills_at_most` went wrong with them.
+  - **`common_area` of two flat faces:** it could be wrong if the plane's stored origin lies very far from the face, also in a part that stands near the origin.
+  - In our test files no volume moved. Of 66,788 common areas 41 did by more than 1e-9 of their value: by at most 2.8e-7 of it on faces smaller than 0.001 mm², and by at most 4.4e-7 mm² on larger ones. None became a refusal or the other way round, and no contact between placed parts was added or lost.
+
+- **haecceity: `Part::bounds` panicked on parts with very short spline edges (For #969).** On an edge whose curve runs over a tiny range of its parameter, such as 0.000004 mm of a thread's edge, every sample between the ends wasn't a number. `Part::bounds` and `face_bounds` stopped the program there. Now such an edge gets its samples like any other.
+
+- **haecceity: points beside a tip or a pole were on the wrong side (For #982, For #981).** `Classifier::classify` could tell points close to a cone's tip, a ball's pole or the points of a spindle torus as inside though they were outside, and the other way round, without a warning. What is built on rays, such as `common_volume`, could be wrong with it.
+  - **Where:** beside the tip of whole cones, and beside the pole of balls and cones cut close to it or through it. On most solids within 0.03 mm; on large balls further out, up to 2 mm at a radius of 5 m.
+  - **A ball cut just beside its pole (For #981)** could be read as a whole on the wrong side of the cut. One 0.000001 mm beside both poles was; now it is right. Its box from `Part::bounds`, `solid_bounds` and `face_bounds` was up to 1 mm off and is exact now. This cure is only for files written so exactly that a face's edges lie within 1e-7 mm of its surface. Others are read as before.
+  - **Now:** close to such a point a face is read as seen along its axis, where nothing swings. On 607,587 points beside made-up cuts 24,456 were wrong before and 2,052 are now, and 18,881 had no answer and 168 have none now. 48 that were right are wrong or without an answer now, nearly all in files whose edges stray from their surfaces.
+  - **Not covered:** solids whose edges stray from their own surfaces by more than their distance to the pole; a ball with a corner of its cut nearer to a pole than 0.002 mm and a thousandth of its radius together; and points within about 0.0005 mm of the tip of a cone cut less than 0.0001 mm beside it. In files with 6 or 7 decimals a few points within about 0.00005 mm of a cut through a pole can lose their answer.
+
+- **haecceity: `common_volume` gives 0 for more solids that only touch (For #954).** The proof that they share nothing looked at one box round both. One cone, ball, torus or spline face anywhere in it, and there was no answer. Now that box is divided, and only the parts where both solids are near each other count.
+  - **Who gains:** solids with cone-cut edges or a round groove that lie away from where they touch, such as a nut on a rod, or a ring that stands clear in a hole.
+  - **Not covered:** such faces close to where the solids touch each other. And solids that stand askew to the axes: the boxes follow the axes and fit worse then. Turned about z both examples have their 0 at every angle tried. Turned about another axis they have it for a few degrees only, how many depends on the axis: about x at 5 degrees and not at 15.
+  - **Only on plain faces:** a solid with a ball, torus or spline face is never taken as absent from a part, because such a face can be read on the wrong side, and the solid's own box with it. In our 947 test files the 32 questions without an answer stay so.
+  - **Cost:** the two examples take 7 and 19 billion instructions; before, giving up took less than 1 billion. A question that still has no answer can take as much: at worst 22 billion more in our tests. On the 947 files these questions cost 1% less in all.
+
+- **haecceity: `common_volume` measures more solids with round walls that dip into flat ones (For #954).** Beside a height where a round wall is only just touched, such as the lowest line of a wire, the slices of the measurement are so narrow that their sum could fail to settle, and the whole answer was `None`. Layers 1e-8 mm thick are left out there now, and what they can hold is counted against the agreement of two measurements in different directions.
+  - **Who gains:** solids with round walls that dip into others or run through them, such as a grid of wires in its frame. In six of our own sets, about 14,600 files, 124 more questions have a volume. In our 947 test files the 32 questions without an answer stay so.
+  - **How exact:** each such volume can be short by what its layers can hold: at most a millionth of the smaller solid. On 960 made-up questions with a known exact value none was off by more than a twentieth of that.
+  - **Cost:** on the 947 files unchanged. A question that fails beside such a height can take much longer, also where it stays without an answer: at worst 102 billion instructions more in our tests, about 6 seconds. The number of lines it may use is limited, but each line costs more the more faces are near.
+  - **Not covered:** cones, balls, tori and splines that are only just touched, a shared volume below a millionth of the smaller solid, and sums that fail to settle elsewhere. No volume that was given before changes. `fills_at_most` goes by the same volumes, so it can now be true where it was false for want of an answer.
+
+- **Holes and counterbores give their depth unrounded too (For #968).** `depth` has two decimals, so a hole drilled again from it could leave a thin skin: 1.46 for 1.462034 mm. The new `exact_depth` beside it is the same span, unrounded, on each hole and on its `cbore`, `spotface`, `outer_steps` and `far_steps`.
+  - `depth` keeps its value, and fingerprints, correspondence and patterns still go by it.
+  - **If you compare whole records,** you will see a new key, whose last digits can change when the part is moved.
+  - The dimensioning plan still states the depths it did.
+
+- **haecceity: a box could be too small beside the seam of a closed surface (For #951).** The search for a face's furthest point stopped at the end of its surface's parameters, also where the surface closes on itself and the face goes on. `Part::bounds`, `solid_bounds` and `face_bounds` could then be short on that side, without a warning: by 0.047 mm on one side of half a lemon-shaped body. Only turned and spline faces can be affected.
+
+- **haecceity: distances to a closed spline face could be too large beside its seam (For #994).** The search for the nearest place stopped where the surface's parameters end, also where the surface closes on itself and goes on. `FaceProbe::distance` was then too large in a strip beside that line, without a warning, also for points on the face itself.
+  - **How much:** it grows with the part. On two made-up shapes up to 0.05 mm at a radius of about 1 mm, 0.3 mm at 10 mm and 3 mm at 100 mm. In our test files up to 0.85 mm, on a real part 0.72 mm.
+  - **Now** the search goes on across the seam. Of 25,924 places on closed faces of our test files, each on the body by OpenCascade too, the distance was too large at 2,008 and is at 78 now, all on one face of a made-up shape. Of 690,576 distances to points round curved faces 16 changed, all to smaller ones. Two of these were too small before and are a little more so now, by 0.007 and 0.09 mm, on faces that are read in the wrong place (#992).
+  - **What else it changes:** a PMI target point beside a seam, which was on no face, is found on its face. Patterns of curved faces and the comparison of congruent parts measure with it too.
+  - **Not covered:** only one nearest place is still sought. Where a curved spline face has several, such as on both sides of a hollow, its distance can still be far too large, without a warning (#876). So can it beside a point where the surface closes up, on an offset face far from the origin, and where a face reaches less than 1% of a turn past its surface's end. A face that is read in the wrong place (#992) gives wrong distances as before, and the search now reaches more of the wrong place: on a made-up tip with a quarter cut out two distances that were right came out too small, by 0.8 and 0.6 mm.
+
+- **haecceity: a ball's face without a full seam could be read as the piece that is cut away (For #933).** **If you use `common_volume`:** two solids could be told to share nothing, 0, though one lay inside the other, because one of them has such a ball. If a file bounds a ball by circles alone, such as a bead with a bore, or a ball with a flat, or has only a point at one of its poles, the face could be taken for the rest of the ball. Open CASCADE writes some balls with a flat and a bore so. Points inside were told as outside and the other way round, distances, shared volumes and the face's box were wrong, and drawings had false lines, all without a warning, while the solid's volume was right. Now the face's area decides which of the two pieces it is.
+  - **Where exactly half the ball is left,** the two pieces have the same area, and the outline's direction decides. That was wrong for what lies between two flats, such as a 10 mm ball 5 mm thick.
+  - **Not covered:** a mesh of such a face can still be of the piece cut away, or be refused. A solid written inside out stays as it was. If only the ball's face is written the wrong way round, the file describes another body, and the ball can now be read as that one where it was right by chance, without a warning. In a few files `common_volume` gives no answer more often than before, where the right one is 0.
+- **haecceity: a side of a ball's outline could be missing in drawings (For #999).** If you draw a ball knob, or a ball with a flat, that Open CASCADE or a program built on it wrote, a part of the ball's outline could be missing, without a warning: up to more than a third of it. It happened where the ball's own axis lies across the stem or flat or askew to it, and the file has no edge from pole to pole. Now the outline is looked for on the whole ball. Pins, cones, rings and whole balls had their full width before.
+  - **Not covered:** small gaps in a ball's outline can remain, in views and sections, up to about a tenth of its radius.
+
+- **Two openings in line are one slot only if nothing is left between them (For #998).** Where something crosses a slot, its two arms are read as one slot. That was also done where up to 1% of the gap was material, such as a floor 0.129 mm thick under a 6 mm deep pocket between two openings: one slot of 20 mm was given for two of 8 mm. Near 1% the last digits decided, so the same part could give one slot or two after it was moved. And a floor or skin of up to 0.1 mm wasn't seen at all.
+  - **What you get:** two slots, if the floor or skin between them is thicker than 0.001 mm, wherever the part lies. Nearer than that a floor can't be told from the rounding of a file with few decimals, which mustn't split a slot that is one. Where rounding leaves no answer at all so close to the floor, it is asked 0.1 mm off it, as before, and a floor up to that thick stays unseen there.
+  - **Not covered:** two openings with rounded ends can still get the full-length slot as well, beside the two short ones, as before. And a rib of up to 0.1 mm along a side wall of the gap (at most a quarter of the slot's width) still isn't seen, because a slot's width is rounded and its walls may lean a little.
+
+- **New in Rust: features from a triangle mesh (For #985).** An STL, or a STEP file written from one, has a flat face for every triangle, so no holes were found. `quiddity::mesh` turns a clean mesh into planes, cylinders and cones, and recognises that: `recognise_stl_bytes`, `recognise_triangles`, and `recognise_faceted_part` for a part with mesh solids. See [docs/meshes.md](docs/meshes.md).
+  - **Only on request.** `recognise`, the evidence, the plan, the command line and Python read every file as before.
+  - **Sizes are estimated:** records on converted faces have the new status `estimated_from_mesh`, never `verified`, and the document says `mesh_estimated`. Their face numbers are the converted part's; `conversion.sources` leads back to the triangles.
+  - **Not covered:** balls, tori, freeform surfaces, and noisy or open meshes are refused with a warning. A true polygon of up to eighteen sides is read as round, with a warning.
+
+## 0.7.7 (2026-12-30)
+
+**For users of 0.7.6.** Slots and pockets that were missed, and some wrong answers around balls and tori put right.
+
+- **What you must do.** Nothing for most. No format has changed. Manifests written by 0.7.6 must be made again, as after every release. If a Python program of yours turns warnings into errors, it now stops at a part with a face or edge that couldn't be read.
+- **What you gain.**
+  - Many more slots and pockets are found where a CAD system wrote a flat wall as several faces.
+  - The outside of a raised rim with an opening is no longer read as a pocket.
+  - Many more solids with an apple- or lemon-shaped face (a spindle torus) are read right inside, and whole turned balls are no longer missing from drawings.
+  - `quiddity evidence`, `quiddity fingerprints` and the Python functions warn of a face or edge that couldn't be read.
+- **What you lose.**
+  - `common_volume` gives no answer beside a face that couldn't be read, also where the answer was right.
+  - A few slots and pockets with divided walls, in parts turned out of the axes and written with 6 decimals or fewer.
+- **What reads differently.** Parts with divided walls: a pocket can move from `prismatic_pockets` to `pockets` and lose its entry in `section_recesses`, so check stored feature references there. In our 947 test files and the 4,862 conformance files none moved.
+- **What is still wrong.** Some balls and tori give a wrong shared volume, mostly 0, without a warning (#976): faces that lack a full seam, and apple- or lemon-shaped faces in files with rounded coordinates. On 5,620 made-up solids 0.7.6 gave 13,957 wrong answers: 11,578 of them are still wrong, 1,675 are right now and 704 are refused; 176 that were right or refused are wrong now, and 50 right ones are refused. Real files have balls and tori without a seam too, some NIST parts among them. We checked the 54 such faces in 10 real files closely, and all 1,916 solids with a ball or torus in our files more coarsely: no shared volume beside a face without a seam was wrong on a real file. A ball cut right beside its pole can also be read on the wrong side (#981); one conformance file is.
+- **What is still missing.** A slot or pocket whose wall is divided into faces that together don't fill one plain rectangle can still be missing, or get a wrong length or depth. Two solids that touch at cones, spheres, tori or spline faces often get no shared volume. No answer means not known, never zero.
+- **Time.** As 0.7.6: recognition of six large parts takes at most 0.04% more instructions.
+
+- **The outside of a raised rim is no longer read as a pocket (For #977).** Where a rim or a tube stood on a face of a solid and had an opening in it, its outside walls could be read as a prismatic pocket, without a warning: whether they were depended on whether one test point fell in the opening. Now such a ring is left out if beside its walls the material lies inside and the air outside, and nowhere the other way round. On about 7,000 made-up parts all 928 false pockets are gone and no real one. Other records can take the false one's place, such as the step levels a plain pad has too. A false pocket can stay on a surface body and in a file with a face missing.
+
+- **Slots and pockets with divided walls are found (For #714).** Some CAD systems write one flat wall as several faces. Quiddity joined them only where straight, square cuts divided the wall in one direction.
+  - **Wrong before, without a warning:** where the dividing edge was askew or a spline, or the wall was divided both ways, a slot could be missing, or read as channels or as pockets half as deep. A pocket with divided walls and floor was read as a prismatic pocket only.
+  - Now the faces count as one wall if together they fill one plain rectangle and the wall across is whole too. **Not covered:** other divided walls are still read face by face, for example where a slot or pocket goes on in a deeper one. Such a slot or pocket can still be missing, or get a length or depth that ends at a joint.
+  - **Turned parts written with few decimals:** of the slots and pockets that are read without divided walls, 127 of 161 are now read with them at 6 decimals (61 before), and all at 7. At 6 decimals or fewer, a few that were read before are now missing: 19 against 447 new ones in our tests.
+  - A prismatic pocket's `sides` and `section` no longer count the joints in a divided wall as corners. Some openings right through a part, their walls divided askew or along a curve, were read as prismatic pockets and no longer are.
+  - A four-sided pocket with divided walls that was a prismatic pocket is now in `pockets`. It loses its entry in `section_recesses`, which had the right size but called it hexagonal or polygonal; the full document lists a refusal instead.
+  - A pocket whose floor is divided too is found with its size, but its floor is still listed as a step level as well, and its end walls can be too.
+
+- **More commands and Python functions warn of a face or edge that couldn't be read.** Features near one can be missing or wrong. `quiddity FILE.STEP`, `quiddity correspond` and `quiddity serve` warned already.
+  - Now `quiddity evidence` and `quiddity fingerprints` print such a line on stderr too. `fingerprints` also prints the other warnings of `quiddity FILE.STEP`, such as a missing part frame. The JSON and the exit codes don't change.
+  - In Python, `recognise`, `recognise_product`, `recognise_products`, `recognise_with_evidence`, `evidence`, `fingerprints` and `correspond` raise one `UserWarning` for such a part. **For programs that turn warnings into errors:** such a part now stops them.
+  - The line from `evidence` and `recognise_with_evidence` names at most ten faces and ten edges; `quiddity FILE.STEP` names them all.
+
+- **haecceity: solids with a spindle torus face were read wrong inside (For #915).** Such a torus (major radius smaller than the tube radius) crosses itself, and rays also counted hits on its inner sheet, which is no part of the face.
+  - **Wrong before:** points inside such a solid could be told as outside, and the other way round. `common_volume` could give a wrong volume, also 0 for a block wholly inside the solid, without a warning. So could what is built on these two.
+  - **Which shapes:** faces whose tube radius is more than twice the major radius, faces that run to the torus's axis, and all with a negative major radius, where rays also missed the ends of the face. Ring and horn tori aren't affected.
+  - Volumes, areas and centres of gravity of such solids were right and don't change.
+  - Such a solid written inside out, or with only that face's sense wrong, is now repaired like others. Many of these had no volume before; now they have one, and `input_repairs()` names the repair.
+
+- **haecceity: turned balls were missing from drawings.** A ball bounded only by its seam got a parameter range without width from `uv_bounds` where the seam's angle at the pole came out by rounding: on most turned balls, and on those in files with few decimals. In 0.7.6 and before, at least since 0.7.2.
+  - **Missing before, without a warning:** the ball's outline in hidden-line views, and its outline in sections. Balls with cuts could lose a part of theirs. Meshes were right.
+  - **Wrong before:** `common_volume` for a whole apple or lemon (a spindle torus as one face) and another solid could be 0 or the whole of the other solid. Such pairs may now get `None`: they are refused, not measured.
+  - `uv_bounds` now gives such faces their whole range. For a spindle torus as one face it runs from pole to pole. A turned profile with such a face now ends on the axis; it ended up to 0.07 mm before it in our tests.
+
+- **haecceity: no shared volume beside a face that couldn't be read.** Where the reader can't resolve a face, `common_volume` and `fills_at_most` went by its edges alone, and a round face bulges past them.
+  - **Wrong before, without a warning:** in our tests with such a face, 0 instead of 2.2 mm³ inside a ball, and 9.9 instead of 4.8 mm³ across a ball void.
+  - Now `common_volume` is `None` and `fills_at_most` never true if either solid has such a face, wherever it is. **Right answers go too:** beside flat and cylindrical faces they were right in our tests.
+  - **Still wrong, as in 0.7.6 (#976):** some balls and tori give a wrong volume, mostly 0, or a wrong "empty", without a warning. These are faces that lack a full seam, also when written as a surface of revolution, and the face of an apple or lemon (a spindle torus) in a file with rounded coordinates, even with its seam. Real files have balls and tori without a seam too; in our check none of them was wrong. On 5,620 made-up solids 0.7.6 gave 13,957 wrong answers: 11,578 of them are still wrong, 1,675 are right now and 704 are refused; 176 that were right or refused are wrong now, and 50 right ones are refused.
+  - Recognition goes on as before in a part with an unread face: it can miss or misread features near it.
+
 ## 0.7.6 (2026-12-29)
 
 **For users of 0.7.5.** Volumes that were missing, and a crash fixed.
@@ -2495,7 +2685,6 @@ Upgrading from 0.4.9:
 - Python native entry points catch internal Rust panics as `quiddity.QuiddityError`
   (a `RuntimeError`, caught by `except Exception`) with the panic message. Normal
   input errors retain their existing `ValueError` / `PmiError` types.
-
 
 - PMI edition upgrades report R4 repairs for unset required `label`/`text` attributes,
   writing empty strings without inventing identifiers or other values. Ordinary AP242
